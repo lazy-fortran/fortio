@@ -23,6 +23,26 @@ with h5py.File(path + ".master.h5", "r") as f:
     link = f.get("profiles", getlink=True)
     check(isinstance(link, h5py.ExternalLink) and link.path == "/core_profiles/0", "external link")
     check(f["profiles"]["profiles_1d.ion.label"].shape == (3,), "external link followed")
+    check(f["ext_1d"].maxshape == (None,) and list(f["ext_1d"][()]) == [1.0, 2.0, 3.0], "extendible 1-D")
+    check(f["ext_scalar"].shape == () and f["ext_scalar"][()] == 7, "scalar stays fixed")
+    check(f["ext_2d"].maxshape == (None, None) and f["ext_2d"].compression == "gzip", "extendible 2-D")
+    check(np.array_equal(f["ext_2d"][()].ravel(), np.arange(1, 19) / 7), "extendible 2-D values")
+    check(f["ext_chunks"].chunks[0] < 5000000, "several chunks")
+    check(np.array_equal(f["ext_chunks"][()], np.arange(1, 5000001) % 7), "extendible chunked values")
+# libhdf5 extends them, as IMAS-Core put_slice does
+with h5py.File(path + ".master.h5", "a") as f:
+    f["ext_1d"].resize((5,))
+    f["ext_1d"][3:] = [4.0, 5.0]
+    f["ext_2d"].resize((4, 8))
+    f["ext_2d"][3, :] = -1.0
+    f["ext_chunks"].resize((5000003,))
+    f["ext_chunks"][-3:] = [9, 9, 9]
+with h5py.File(path + ".master.h5", "r") as f:
+    check(list(f["ext_1d"][()]) == [1.0, 2.0, 3.0, 4.0, 5.0], "extended 1-D")
+    e = f["ext_2d"][()]
+    check(np.array_equal(e[:3, :6].ravel(), np.arange(1, 19) / 7) and np.all(e[3] == -1.0), "extended 2-D")
+    check(np.array_equal(f["ext_chunks"][:5000000], np.arange(1, 5000001) % 7) and
+          list(f["ext_chunks"][-3:]) == [9, 9, 9], "extended chunked")
 with h5py.File(path, "r") as f:
     g = f["core_profiles/0"]
     check(f.attrs["Conventions"] in (b"IMAS", "IMAS"), "root text attribute")

@@ -54,6 +54,9 @@ module fortio_h5write
         !> Chunk dimensions; more than one chunk uses a fixed-array index at index_address.
         integer(int64), allocatable :: chunk(:)
         integer(int64) :: index_address = UNDEFINED
+        !> Unlimited maximum dimensions, chunked with a version 2 B-tree index.
+        logical :: extendible = .false.
+        integer(int64) :: node_size = 2048
         type(string_t), allocatable :: vstrings(:)
         integer(int64), allocatable :: heap_ids(:, :)
         type(wattr_t), allocatable :: attrs(:)
@@ -77,6 +80,7 @@ module fortio_h5write
         integer(int64) :: origin = 0
         integer :: deflate = 0
         logical :: shuffle = .false.
+        logical :: extendible = .false.
     contains
         procedure :: create => writer_create
         procedure :: close => writer_close
@@ -99,6 +103,7 @@ module fortio_h5write
         procedure :: attach_scales => writer_attach_scales
         procedure :: placeholder => writer_placeholder
         procedure :: set_deflate => writer_set_deflate
+        procedure :: set_extendible => writer_set_extendible
         procedure, private :: object
         procedure, private :: add_object
         procedure, private :: add_dataset
@@ -212,17 +217,26 @@ contains
         b = [int(25, int8), le_bytes(0_int64, 3), le_bytes(16_int64, 4), dt_reference()]
     end function dt_vlen_reference
 
-    function dataspace(dims) result(b)
+    function dataspace(dims, unlimited) result(b)
         integer(int64), intent(in) :: dims(:)
+        logical, intent(in), optional :: unlimited
         integer(int8), allocatable :: b(:)
         integer :: i, stype
+        logical :: maxdims
 
+        maxdims = .false.
+        if (present(unlimited)) maxdims = unlimited .and. size(dims) > 0
         stype = 1
         if (size(dims) == 0) stype = 0
-        b = [2_int8, int(size(dims), int8), 0_int8, int(stype, int8)]
+        b = [2_int8, int(size(dims), int8), int(merge(1, 0, maxdims), int8), int(stype, int8)]
         do i = 1, size(dims)
             b = [b, le_bytes(dims(i), 8)]
         end do
+        if (maxdims) then
+            do i = 1, size(dims)
+                b = [b, spread(-1_int8, 1, 8)]
+            end do
+        end if
     end function dataspace
 
     function message(kind, flags, body) result(b)
@@ -417,10 +431,11 @@ contains
         this%objs(idx)%dims = dims
         this%objs(idx)%element_size = element_size
         if (present(shared_type)) this%objs(idx)%shared_type = shared_type
+        this%objs(idx)%extendible = this%extendible .and. size(dims) > 0
         if (size(raw) == 0) return
         this%objs(idx)%data_address = this%eof
         call this%out%seek(this%origin + this%eof + 1)
-        if (this%deflate > 0 .and. size(dims) > 0) then
+        if ((this%deflate > 0 .or. this%objs(idx)%extendible) .and. size(dims) > 0) then
             call write_chunks(this, this%objs(idx), raw, status)
         else
             this%objs(idx)%stored_size = size(raw, kind=int64)
@@ -459,7 +474,7 @@ contains
         integer(int8), allocatable :: buffer(:), shuffled(:), packed(:), block(:)
         integer(int64), allocatable :: grid(:), at(:), addresses(:), sizes(:)
         integer(int64) :: k, n, width, header
-        integer :: r, page_bits
+        integer :: r, page_bits, r_dim
 
         r = size(o%dims)
         o%deflate = this%deflate
@@ -472,7 +487,9 @@ contains
         do k = 0, n - 1
             call chunk_origin(k, grid, at)
             call gather(at * o%chunk)
-            if (o%shuffle) then
+            if (o%deflate == 0) then
+                packed = buffer
+            else if (o%shuffle) then
                 call shuffle_bytes(buffer, int(o%element_size), shuffled)
                 call compress_zlib(shuffled, packed, status, level=o%deflate)
             else
@@ -486,6 +503,10 @@ contains
             this%eof = this%eof + sizes(k + 1)
         end do
         o%stored_size = sizes(1)
+        if (o%extendible) then
+            call btree2_index()
+            return
+        end if
         if (n == 1) return
         ! fixed-array index: header, then a data block of (address, size, mask) entries
         width = min(8_int64, 1 + (bit_length(product(o%chunk) * o%element_size) - 1 + 8) / 8)
@@ -506,6 +527,50 @@ contains
         this%eof = header + 28 + size(block, kind=int64)
 
     contains
+
+        !> Version 2 B-tree chunk index of depth 0: header, then one leaf with a record
+        !> per chunk in chunk-grid order. The node holds every record, so libhdf5 can
+        !> add chunks when the dataset is extended.
+        subroutine btree2_index()
+            integer(int64) :: rec_size, node_size, header
+            integer :: btype
+
+            width = min(8_int64, 1 + (bit_length(product(o%chunk) * o%element_size) - 1 + 8) / 8)
+            if (o%deflate > 0) then
+                btype = 11
+                rec_size = 8 + width + 4 + 8 * r
+            else
+                btype = 10
+                rec_size = 8 + 8 * r
+            end if
+            node_size = max(2048_int64, 10 + n * rec_size)
+            if (n > 65535) then
+                call status%set(FORTIO_ESHAPE, "more than 65535 chunks in an extendible dataset")
+                return
+            end if
+            header = this%eof
+            block = [transfer("BTHD", [0_int8]), 0_int8, int(btype, int8), le_bytes(node_size, 4), &
+                le_bytes(rec_size, 2), le_bytes(0_int64, 2), 100_int8, 40_int8, le_bytes(header + 38, 8), &
+                le_bytes(n, 2), le_bytes(n, 8)]
+            block = [block, le_bytes(int(lookup3_checksum(block), int64), 4)]
+            call this%out%write_bytes(block, status)
+            if (.not. status%ok()) return
+            block = [transfer("BTLF", [0_int8]), 0_int8, int(btype, int8)]
+            do k = 0, n - 1
+                call chunk_origin(k, grid, at)
+                block = [block, le_bytes(addresses(k + 1), 8)]
+                if (btype == 11) block = [block, le_bytes(sizes(k + 1), int(width)), le_bytes(0_int64, 4)]
+                do r_dim = 1, r
+                    block = [block, le_bytes(at(r_dim), 8)]
+                end do
+            end do
+            block = [block, le_bytes(int(lookup3_checksum(block), int64), 4)]
+            block = [block, spread(0_int8, 1, int(node_size) - size(block))]
+            call this%out%write_bytes(block, status)
+            o%index_address = header
+            o%node_size = node_size
+            this%eof = header + 38 + node_size
+        end subroutine btree2_index
 
         !> Chunk grid position of chunk `k`, last dimension fastest.
         pure subroutine chunk_origin(k, grid, at)
@@ -682,6 +747,16 @@ contains
         this%shuffle = .false.
         if (present(shuffle)) this%shuffle = shuffle
     end subroutine writer_set_deflate
+
+    !> Datasets written from now on have unlimited maximum dimensions and a version 2
+    !> B-tree chunk index, so that libhdf5 can extend them, as the IMAS Access Layer
+    !> appends time slices. Scalars stay contiguous.
+    subroutine writer_set_extendible(this, extendible)
+        class(h5_writer_t), intent(inout) :: this
+        logical, intent(in) :: extendible
+
+        this%extendible = extendible
+    end subroutine writer_set_extendible
 
     !> Scalar one-character dataset without data, the NetCDF-4 `char` variable that
     !> carries only attributes.
@@ -1184,7 +1259,7 @@ contains
                     msgs = [msgs, message(6, 0, body)]
                 end do
             case (DATASET)
-                msgs = [msgs, message(1, 0, dataspace(o%dims))]
+                msgs = [msgs, message(1, 0, dataspace(o%dims, o%extendible))]
                 if (o%shared_type > 0) then
                     msgs = [msgs, message(3, 3, [3_int8, 2_int8, &
                         le_bytes(this%objs(o%shared_type)%address, 8)])]
@@ -1193,9 +1268,10 @@ contains
                 end if
                 msgs = [msgs, message(5, 1, [3_int8, 10_int8])]
                 nbytes = product(o%dims) * o%element_size
-                if (o%deflate > 0) then
+                if (o%deflate > 0 .or. o%extendible) then
                     ! filter pipeline version 2: shuffle (id 2, element size), deflate (id 1)
-                    if (o%shuffle) then
+                    if (o%deflate == 0) then
+                    else if (o%shuffle) then
                         msgs = [msgs, message(11, 0, [2_int8, 2_int8, le_bytes(2_int64, 2), &
                             le_bytes(0_int64, 2), le_bytes(1_int64, 2), le_bytes(o%element_size, 4), &
                             le_bytes(1_int64, 2), le_bytes(0_int64, 2), le_bytes(1_int64, 2), &
@@ -1208,7 +1284,9 @@ contains
                     ! HDF5 requires the shortest encoding of the largest chunk dimension
                     width = (bit_length(max(maxval(o%chunk), o%element_size)) + 7) / 8
                     if (width == 0) width = 1
-                    if (o%index_address == UNDEFINED) then
+                    if (o%extendible) then
+                        body = [4_int8, 2_int8, 0_int8, int(size(o%dims) + 1, int8), int(width, int8)]
+                    else if (o%index_address == UNDEFINED) then
                         ! single chunk index (1), flag bit 1: the chunk is filtered
                         body = [4_int8, 2_int8, 2_int8, int(size(o%dims) + 1, int8), int(width, int8)]
                     else
@@ -1218,7 +1296,11 @@ contains
                         body = [body, le_bytes(o%chunk(k), width)]
                     end do
                     body = [body, le_bytes(o%element_size, width)]
-                    if (o%index_address == UNDEFINED) then
+                    if (o%extendible) then
+                        ! version 2 B-tree index (5): node size, split and merge percent
+                        body = [body, 5_int8, le_bytes(o%node_size, 4), 100_int8, 40_int8, &
+                            le_bytes(o%index_address, 8)]
+                    else if (o%index_address == UNDEFINED) then
                         body = [body, 1_int8, le_bytes(o%stored_size, 8), le_bytes(0_int64, 4), &
                             le_bytes(o%data_address, 8)]
                     else
