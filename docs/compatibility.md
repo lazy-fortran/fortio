@@ -40,13 +40,36 @@ The `netcdf` module provides the required overloads of:
 
 - file creation, opening, closing, and define/data-mode transitions;
 - dimension, variable, group, and attribute definition and inquiry;
+- NetCDF-4 groups (`nf90_def_grp`, `nf90_inq_ncid`) with their own
+  dimensions, variables and attributes; a group sees the dimensions of the
+  groups above it, as in netCDF-C;
 - whole-variable and required hyperslab `nf90_get_var`/`nf90_put_var`,
   including character variables of classic and NetCDF-4 files;
-- `nf90_def_var_deflate` for the SIMPLE whole-variable chunk layout;
+- `nf90_def_var_deflate` and `nf90_def_var_chunking` for the whole-variable
+  chunk layout; a chunk grid smaller than the variable returns
+  `NF90_ENOTSUPPORT`;
 - error codes and `nf90_strerror`.
 
 The adapter is source-compatible only for those overloads. It is not a
 replacement for the complete netcdf-fortran package.
+
+## NetCDF C interface
+
+The `fortio::netcdf_c` CMake target provides the netCDF-C functions that C
+code, or Fortran code binding netCDF-C through ISO C, calls in our codes, with
+netCDF-C's names, signatures and constants in `include/netcdf.h`: `nc_open`,
+`nc_create`, `nc_close`, `nc_enddef`, `nc_redef`, `nc_def_grp`,
+`nc_inq_ncid`, `nc_inq_grp_full_ncid`, `nc_def_dim`, `nc_inq_dimid`,
+`nc_inq_dimlen`, `nc_def_var`, `nc_def_var_chunking`, `nc_def_var_deflate`,
+`nc_inq_varid`, `nc_inq_varndims`, `nc_inq_vardimid`, `nc_inq_attlen`,
+`nc_put_att_text`, `nc_put_att_double`, `nc_get_att_text`,
+`nc_get_att_int`, `nc_get_att_double`, `nc_put_var_double`,
+`nc_get_var_double`, `nc_get_vara_double`, `nc_get_vara_int`,
+`nc_put_var_text` and `nc_get_var_text`. A hyperslab read reads the whole
+variable and returns the requested block. Linking it
+instead of the netCDF C library needs no source change. Text attributes lose
+trailing blanks. The fpm build does not include it, so fpm users never get
+the `nc_*` names.
 
 ## HDF5 adapters and native engine
 

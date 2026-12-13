@@ -57,6 +57,21 @@ add_library(fortio
     src/netcdf.f90
 )
 add_library(fortio::fortio ALIAS fortio)
+
+# The netCDF-C functions C callers need (include/netcdf.h), implemented on
+# fortio. A separate library, so that only programs that want the nc_* names
+# get them.
+add_library(fortio_netcdf_c capi/fortio_netcdf_c.f90)
+add_library(fortio::netcdf_c ALIAS fortio_netcdf_c)
+target_link_libraries(fortio_netcdf_c PUBLIC fortio)
+set_target_properties(fortio_netcdf_c PROPERTIES
+    Fortran_MODULE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/modules"
+    EXPORT_NAME netcdf_c
+)
+target_include_directories(fortio_netcdf_c PUBLIC
+    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+    "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
+)
 target_link_libraries(fortio PUBLIC pthread)
 set_target_properties(fortio PROPERTIES
     Fortran_MODULE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/modules"
@@ -318,6 +333,24 @@ if(FORTIO_BUILD_TESTING)
         "${CMAKE_CURRENT_BINARY_DIR}/hdf5-deflate.h5"
         "${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/verify_hdf5_deflate.py")
 
+    add_executable(test_netcdf_c_api capi/test_netcdf_c_api.c)
+    target_link_libraries(test_netcdf_c_api PRIVATE fortio::netcdf_c)
+    set_target_properties(test_netcdf_c_api PROPERTIES LINKER_LANGUAGE Fortran)
+    add_test(NAME netcdf_c_api COMMAND test_netcdf_c_api
+        "${CMAKE_CURRENT_BINARY_DIR}/fortio-c-api.nc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/verify_netcdf_c_api.py"
+        "${CMAKE_CURRENT_BINARY_DIR}/netcdf-c-api-input.nc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/make_netcdf_c_api_input.py"
+        "${CMAKE_CURRENT_BINARY_DIR}/fortio-c-api-classic.nc")
+
+    add_executable(test_netcdf4_groups test/test_netcdf4_groups.f90)
+    target_link_libraries(test_netcdf4_groups PRIVATE fortio)
+    add_test(NAME netcdf4_groups COMMAND test_netcdf4_groups
+        "${CMAKE_CURRENT_BINARY_DIR}/fortio-groups.nc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/verify_netcdf4_groups.py"
+        "${CMAKE_CURRENT_BINARY_DIR}/netcdf-c-groups.nc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/make_netcdf4_groups.py")
+
     add_executable(test_netcdf4_deflate test/test_netcdf4_deflate.f90)
     target_link_libraries(test_netcdf4_deflate PRIVATE fortio)
     add_test(NAME netcdf4_deflate COMMAND test_netcdf4_deflate
@@ -378,7 +411,8 @@ if(FORTIO_BUILD_TESTING)
 endif()
 
 if(FORTIO_INSTALL)
-    install(TARGETS fortio EXPORT fortio-targets
+    install(FILES include/netcdf.h DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+    install(TARGETS fortio fortio_netcdf_c EXPORT fortio-targets
         ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
         LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
         RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"

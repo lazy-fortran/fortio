@@ -113,6 +113,8 @@ module fortio_hdf5_writer
         procedure :: add_root_text_attribute => hdf5_add_root_text_attribute
         procedure :: add_root_i32_attribute => hdf5_add_root_i32_attribute
         procedure :: add_root_r64_attribute => hdf5_add_root_r64_attribute
+        procedure :: add_root_r64_attribute_values => hdf5_add_root_r64_attribute_values
+        procedure :: add_r64_attribute_values => hdf5_add_r64_attribute_values
         procedure :: mark_dimension_scale => hdf5_mark_dimension_scale
         procedure :: set_dimension_list => hdf5_set_dimension_list
         procedure :: set_deflate => hdf5_set_deflate
@@ -619,6 +621,15 @@ contains
         character(len=*), intent(in) :: dataset_name, name
         real(real64), intent(in) :: value
         type(fortio_status_t), intent(inout) :: status
+
+        call hdf5_add_r64_attribute_values(this, dataset_name, name, [value], status)
+    end subroutine hdf5_add_r64_attribute
+
+    subroutine hdf5_add_r64_attribute_values(this, dataset_name, name, values, status)
+        class(hdf5_writer_t), intent(inout) :: this
+        character(len=*), intent(in) :: dataset_name, name
+        real(real64), intent(in) :: values(:)
+        type(fortio_status_t), intent(inout) :: status
         type(hdf5_output_attribute_t) :: attribute
         integer :: dataset_id
 
@@ -626,47 +637,93 @@ contains
         if (.not. status%ok()) return
         attribute%name = trim(name)
         attribute%type_code = TYPE_R64
-        attribute%values_r64 = [value]
+        attribute%values_r64 = values
         call append_attribute(this%datasets(dataset_id)%attributes, attribute, status)
-    end subroutine hdf5_add_r64_attribute
+    end subroutine hdf5_add_r64_attribute_values
 
-    subroutine hdf5_add_root_text_attribute(this, name, value, status)
+    !> An attribute of the root group, or of the group at path `group`.
+    subroutine hdf5_add_root_text_attribute(this, name, value, status, group)
         class(hdf5_writer_t), intent(inout) :: this
         character(len=*), intent(in) :: name, value
         type(fortio_status_t), intent(inout) :: status
+        character(len=*), intent(in), optional :: group
         type(hdf5_output_attribute_t) :: attribute
+        integer :: group_id
 
         attribute%name = trim(name)
         attribute%type_code = TYPE_TEXT
         attribute%value_text = value
-        call append_attribute(this%groups(1)%attributes, attribute, status)
+        call attribute_group(this, group, group_id, status)
+        if (.not. status%ok()) return
+        call append_attribute(this%groups(group_id)%attributes, attribute, status)
     end subroutine hdf5_add_root_text_attribute
 
-    subroutine hdf5_add_root_i32_attribute(this, name, values, status)
+    !> An attribute of the root group, or of the group at path `group`.
+    subroutine hdf5_add_root_i32_attribute(this, name, values, status, group)
         class(hdf5_writer_t), intent(inout) :: this
         character(len=*), intent(in) :: name
         integer(int32), intent(in) :: values(:)
         type(fortio_status_t), intent(inout) :: status
+        character(len=*), intent(in), optional :: group
         type(hdf5_output_attribute_t) :: attribute
+        integer :: group_id
 
         attribute%name = trim(name)
         attribute%type_code = TYPE_I32
         attribute%values_i32 = values
-        call append_attribute(this%groups(1)%attributes, attribute, status)
+        call attribute_group(this, group, group_id, status)
+        if (.not. status%ok()) return
+        call append_attribute(this%groups(group_id)%attributes, attribute, status)
     end subroutine hdf5_add_root_i32_attribute
 
-    subroutine hdf5_add_root_r64_attribute(this, name, value, status)
+    !> An attribute of the root group, or of the group at path `group`.
+    subroutine hdf5_add_root_r64_attribute(this, name, value, status, group)
         class(hdf5_writer_t), intent(inout) :: this
         character(len=*), intent(in) :: name
         real(real64), intent(in) :: value
         type(fortio_status_t), intent(inout) :: status
+        character(len=*), intent(in), optional :: group
         type(hdf5_output_attribute_t) :: attribute
+        integer :: group_id
 
         attribute%name = trim(name)
         attribute%type_code = TYPE_R64
         attribute%values_r64 = [value]
-        call append_attribute(this%groups(1)%attributes, attribute, status)
+        call attribute_group(this, group, group_id, status)
+        if (.not. status%ok()) return
+        call append_attribute(this%groups(group_id)%attributes, attribute, status)
     end subroutine hdf5_add_root_r64_attribute
+
+    !> A double attribute with any number of values on the root group or `group`.
+    subroutine hdf5_add_root_r64_attribute_values(this, name, values, status, group)
+        class(hdf5_writer_t), intent(inout) :: this
+        character(len=*), intent(in) :: name
+        real(real64), intent(in) :: values(:)
+        type(fortio_status_t), intent(inout) :: status
+        character(len=*), intent(in), optional :: group
+        type(hdf5_output_attribute_t) :: attribute
+        integer :: group_id
+
+        attribute%name = trim(name)
+        attribute%type_code = TYPE_R64
+        attribute%values_r64 = values
+        call attribute_group(this, group, group_id, status)
+        if (.not. status%ok()) return
+        call append_attribute(this%groups(group_id)%attributes, attribute, status)
+    end subroutine hdf5_add_root_r64_attribute_values
+
+    subroutine attribute_group(this, group, group_id, status)
+        class(hdf5_writer_t), intent(inout) :: this
+        character(len=*), intent(in), optional :: group
+        integer, intent(out) :: group_id
+        type(fortio_status_t), intent(inout) :: status
+
+        call status%clear()
+        group_id = 1
+        if (.not. present(group)) return
+        if (len_trim(group) == 0) return
+        call ensure_group_path(this, group, group_id, status)
+    end subroutine attribute_group
 
     subroutine hdf5_mark_dimension_scale(this, dataset_name, status, coordinate_variable)
         class(hdf5_writer_t), intent(inout) :: this
@@ -686,8 +743,9 @@ contains
             "CLASS", "DIMENSION_SCALE", status)
         if (.not. status%ok()) return
         if (is_coordinate) then
+            ! NetCDF-C names a coordinate scale by its own name, not its path.
             call append_dimension_scale_text(this%datasets(dataset_id)%attributes, &
-                "NAME", trim(dataset_name), status)
+                "NAME", trim(dataset_name(scan(dataset_name, "/", back=.true.) + 1:)), status)
         else
             write (scale_name, '("This is a netCDF dimension but not a netCDF variable.",i10)') &
                 product(this%datasets(dataset_id)%dimensions)
@@ -1465,8 +1523,8 @@ contains
             data_size = 4*size(attribute%values_i32)
         case (TYPE_R64)
             datatype_size = 20
-            dataspace_size = 4
-            data_size = 8
+            dataspace_size = merge(4, 12, size(attribute%values_r64) == 1)
+            data_size = 8*size(attribute%values_r64)
         case default
             datatype_size = 0
             dataspace_size = 0
@@ -1757,7 +1815,7 @@ contains
             call append_le16(payload, 12)
         case (TYPE_R64)
             call append_le16(payload, 20)
-            call append_le16(payload, 4)
+            call append_le16(payload, merge(4, 12, size(attribute%values_r64) == 1))
         end select
         call append_u8(payload, 0)
         call append_text(payload, attribute%name)
@@ -1782,6 +1840,9 @@ contains
         if (attribute%type_code == TYPE_I32) then
             call append_values(payload, [2_int8, 1_int8, 0_int8, 1_int8])
             call append_le64(payload, int(size(attribute%values_i32), int64))
+        else if (attribute%type_code == TYPE_R64 .and. size(attribute%values_r64) /= 1) then
+            call append_values(payload, [2_int8, 1_int8, 0_int8, 1_int8])
+            call append_le64(payload, int(size(attribute%values_r64), int64))
         else
             call append_values(payload, [2_int8, 0_int8, 0_int8, 0_int8])
         end if
@@ -1797,7 +1858,9 @@ contains
                 call append_le32(payload, attribute%values_i32(i))
             end do
         case (TYPE_R64)
-            call append_le_r64(payload, attribute%values_r64(1))
+            do i = 1, size(attribute%values_r64)
+                call append_le_r64(payload, attribute%values_r64(i))
+            end do
         end select
     end function make_attribute_payload
 
