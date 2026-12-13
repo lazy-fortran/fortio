@@ -13,6 +13,7 @@ Fortio provides:
 - `nf90_*`, `hdf5_tools`, and HDF5-Lite migration adapters;
 - the netCDF-C functions our C callers use, under their own names
   (`fortio::netcdf_c`, `include/netcdf.h`);
+- `fortio_ncgen`, CDL to NetCDF-4 for text-based inputs;
 - CDF-1, CDF-2, and the documented NetCDF-4/HDF5 layouts;
 - an internal Deflate codec shared by HDF5, NetCDF-4, and ZIP output;
 - thread-safe independent handles and serialized same-path updates;

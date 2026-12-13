@@ -71,6 +71,15 @@ instead of the netCDF C library needs no source change. Text attributes lose
 trailing blanks. The fpm build does not include it, so fpm users never get
 the `nc_*` names.
 
+## CDL to NetCDF-4
+
+`fortio_ncgen [-4] -o OUTPUT.nc INPUT.cdl` converts the part of CDL that
+text-based example inputs use: nested groups, fixed dimensions, `double`,
+`int` and `char` variables, text and numeric attributes of variables and
+groups, and a data section with number lists and strings. Strings fill the
+fastest dimension and are padded with NUL, as `ncgen` does. Its output holds
+the same content as netCDF-C's `ncgen -4` for `test/fixtures/ncgen-example.cdl`.
+
 ## HDF5 adapters and native engine
 
 The ITP `hdf5_tools` surface supports the required typed `h5_add` and `h5_get`

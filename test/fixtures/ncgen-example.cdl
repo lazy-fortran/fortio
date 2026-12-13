@@ -1,0 +1,31 @@
+// The CDL subset of fortio_ncgen: nested groups, an inherited dimension,
+// double, int and char variables, attributes of every kind.
+netcdf example {
+dimensions: s = 4 ;
+variables:
+  double s(s) ; s:units = "1" ;
+  int flags(s) ;
+  :title = "fortio_ncgen example" ;
+  :version = 3 ;
+  :window = 0.25, 0.5 ;
+data:
+  s = 0, 0.25, 0.5, 1 ;
+  flags = 1, -2, 3, 40 ;
+group: interferometer {
+  dimensions: chord = 2 ; xyz = 3 ; strlen = 8 ;
+  variables:
+    double start(chord, xyz) ; start:units = "m" ;
+    char label(chord, strlen) ;
+    :source = "synthetic" ;
+  data:
+    start = 1.35, 0, -0.9,
+    8e+10, -1.5e-3, 2 ;
+    label = "V135", "H000" ;
+  group: nested {
+    variables:
+      double profile(s) ; profile:scale = 2.5 ;
+    data:
+      profile = 1, 2, 3, 4 ;
+    }
+  }
+}
