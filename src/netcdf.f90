@@ -23,6 +23,7 @@ module netcdf
     integer, parameter, public :: NF90_EINVAL = FORTIO_ESHAPE
     integer, parameter, public :: NF90_EEXIST = FORTIO_EEXIST
     integer, parameter, public :: NF90_ERANGE = FORTIO_ERANGE
+    integer, parameter, public :: NF90_ENOGRP = FORTIO_ENOTFOUND
     integer, parameter, public :: NF90_NOWRITE = 0
     integer, parameter, public :: NF90_WRITE = 1
     integer, parameter, public :: NF90_CLOBBER = 0
@@ -30,6 +31,8 @@ module netcdf
     integer, parameter, public :: NF90_CLASSIC_MODEL = 256
     integer, parameter, public :: NF90_NETCDF4 = 4096
     integer, parameter, public :: NF90_UNLIMITED = 0
+    integer, parameter, public :: NF90_CHUNKED = 0
+    integer, parameter, public :: NF90_CONTIGUOUS = 1
     integer, parameter, public :: NF90_GLOBAL = 0
     integer, parameter, public :: NF90_MAX_NAME = 256
     integer, parameter, public :: NF90_MAX_VAR_DIMS = 1024
@@ -43,8 +46,12 @@ module netcdf
     integer, parameter, public :: NF90_STRING = 12
 
     integer, parameter :: MAX_OPEN_FILES = 32
+    type :: netcdf4_group_t
+        character(len=:), allocatable :: path
+    end type netcdf4_group_t
     type :: netcdf4_file_t
         type(hdf5_file_t) :: hdf5
+        type(netcdf4_group_t), allocatable :: groups(:)
         type(classic_dimension_t), allocatable :: dimensions(:)
         type(classic_attribute_t), allocatable :: global_attributes(:)
         type(classic_variable_t), allocatable :: variables(:)
@@ -56,6 +63,17 @@ module netcdf
     logical, save :: writing(MAX_OPEN_FILES) = .false.
     logical, save :: writing_netcdf4(MAX_OPEN_FILES) = .false.
     logical, save :: netcdf4_reading(MAX_OPEN_FILES) = .false.
+
+    ! A NetCDF-4 group is a handle above MAX_OPEN_FILES that names a file slot
+    ! and the group's path. Dimensions, variables and group attributes of a
+    ! file keep one flat list each, named by their path below the root, so
+    ! "a/b/x" is x in group b of group a. NetCDF names cannot contain "/".
+    integer, parameter :: MAX_GROUP_HANDLES = 4096
+    type :: group_handle_t
+        integer :: slot = 0
+        character(len=:), allocatable :: path
+    end type group_handle_t
+    type(group_handle_t), save :: group_handles(MAX_GROUP_HANDLES)
 
     interface nf90_get_var
         module procedure get_char_scalar, get_char_rank1
@@ -94,7 +112,9 @@ module netcdf
     public :: nf90_inq_dimid, nf90_inquire_dimension, nf90_inquire_variable
     public :: nf90_inquire_attribute, nf90_get_att
     public :: nf90_put_att, nf90_redef, nf90_def_grp, nf90_inq_ncid
-    public :: nf90_def_var_deflate
+    public :: nf90_def_var_deflate, nf90_def_var_chunking
+    public :: fortio_variable_shape, fortio_dimension_length, fortio_get_var_flat
+    public :: fortio_root_ncid
 
 contains
 
@@ -176,9 +196,11 @@ contains
         ncid = slot
     end function nf90_create
 
-    integer function nf90_close(ncid) result(code)
-        integer, intent(in) :: ncid
+    integer function nf90_close(group_ncid) result(code)
+        integer, intent(in) :: group_ncid
+        integer :: ncid
         type(fortio_status_t) :: status
+        ncid = slot_of(group_ncid)
 
         if (.not. valid_id(ncid)) then
             code = NF90_EBADID
@@ -202,64 +224,85 @@ contains
         code = status%code
     end function nf90_close
 
-    integer function nf90_def_dim(ncid, name, length, dimid) result(code)
-        integer, intent(in) :: ncid
+    integer function nf90_def_dim(group_ncid, name, length, dimid) result(code)
+        integer, intent(in) :: group_ncid
+        integer :: ncid
         character(len=*), intent(in) :: name
         integer, intent(in) :: length
         integer, intent(out) :: dimid
         type(fortio_status_t) :: status
+        ncid = slot_of(group_ncid)
 
         if (.not. valid_writer(ncid)) then
             code = NF90_EBADID
             dimid = -1
             return
         end if
-        call writers(ncid)%define_dimension(name, int(length, int64), &
+        if (.not. valid_object_name(name)) then
+            code = NF90_EINVAL
+            dimid = -1
+            return
+        end if
+        call writers(ncid)%define_dimension(group_prefix(group_ncid)//trim(name), int(length, int64), &
             length == NF90_UNLIMITED, dimid, status)
         code = finish_status(status)
         if (code == NF90_NOERR) dimid = dimid + 1
     end function nf90_def_dim
 
-    integer function def_var_scalar(ncid, name, type_code, varid) result(code)
-        integer, intent(in) :: ncid, type_code
+    integer function def_var_scalar(group_ncid, name, type_code, varid) result(code)
+        integer, intent(in) :: group_ncid, type_code
+        integer :: ncid
         character(len=*), intent(in) :: name
         integer, intent(out) :: varid
         integer :: scalar_dimension_ids(0)
+        ncid = slot_of(group_ncid)
 
-        code = def_var_array(ncid, name, type_code, scalar_dimension_ids, varid)
+        code = def_var_array(group_ncid, name, type_code, scalar_dimension_ids, varid)
     end function def_var_scalar
 
-    integer function def_var_one_dimension(ncid, name, type_code, dimension_id, &
+    integer function def_var_one_dimension(group_ncid, name, type_code, dimension_id, &
             varid) result(code)
-        integer, intent(in) :: ncid, type_code, dimension_id
+        integer, intent(in) :: group_ncid, type_code, dimension_id
+        integer :: ncid
         character(len=*), intent(in) :: name
         integer, intent(out) :: varid
+        ncid = slot_of(group_ncid)
 
-        code = def_var_array(ncid, name, type_code, [dimension_id], varid)
+        code = def_var_array(group_ncid, name, type_code, [dimension_id], varid)
     end function def_var_one_dimension
 
-    integer function def_var_array(ncid, name, type_code, dimension_ids, varid) result(code)
-        integer, intent(in) :: ncid, type_code
+    integer function def_var_array(group_ncid, name, type_code, dimension_ids, varid) result(code)
+        integer, intent(in) :: group_ncid, type_code
+        integer :: ncid
         character(len=*), intent(in) :: name
         integer, intent(in) :: dimension_ids(:)
         integer, intent(out) :: varid
         type(fortio_status_t) :: status
+        ncid = slot_of(group_ncid)
 
         if (.not. valid_writer(ncid)) then
             code = NF90_EBADID
             varid = -1
             return
         end if
-        call writers(ncid)%define_variable(name, type_code, dimension_ids - 1, &
+        if (.not. valid_object_name(name)) then
+            code = NF90_EINVAL
+            varid = -1
+            return
+        end if
+        call writers(ncid)%define_variable(group_prefix(group_ncid)//trim(name), type_code, &
+            dimension_ids - 1, &
             varid, status)
         code = finish_status(status)
         if (code == NF90_NOERR) varid = varid + 1
     end function def_var_array
 
-    integer function nf90_def_var_deflate(ncid, varid, shuffle, deflate, &
+    integer function nf90_def_var_deflate(group_ncid, varid, shuffle, deflate, &
             deflate_level) result(code)
-        integer, intent(in) :: ncid, varid, shuffle, deflate, deflate_level
+        integer, intent(in) :: group_ncid, varid, shuffle, deflate, deflate_level
+        integer :: ncid
         type(fortio_status_t) :: status
+        ncid = slot_of(group_ncid)
 
         if (.not. valid_writer(ncid)) then
             code = NF90_EBADID
@@ -286,9 +329,52 @@ contains
         code = finish_status(status)
     end function nf90_def_var_deflate
 
-    integer function nf90_enddef(ncid) result(code)
-        integer, intent(in) :: ncid
+    !> Storage of a NetCDF-4 variable. The writer stores a variable either
+    !> contiguous or, with deflate, as one chunk covering the whole variable,
+    !> so NF90_CHUNKED accepts only chunk sizes equal to the dimension lengths
+    !> (Fortran order) and NF90_ENOTSUPPORT reports any other chunk grid. A
+    !> variable without deflate is stored contiguous either way.
+    integer function nf90_def_var_chunking(ncid, varid, storage, chunksizes) result(code)
+        integer, intent(in) :: ncid, varid, storage
+        integer, intent(in), optional :: chunksizes(:)
+        integer :: slot, rank, i, length
+
+        slot = slot_of(ncid)
+        if (.not. valid_writer(slot)) then
+            code = NF90_EBADID
+            return
+        end if
+        if (varid < 1 .or. varid > size(writers(slot)%variables)) then
+            code = NF90_ENOTVAR
+            return
+        end if
+        if (.not. writing_netcdf4(slot)) then
+            code = NF90_ENOTSUPPORT
+            return
+        end if
+        code = NF90_NOERR
+        if (storage == NF90_CONTIGUOUS) return
+        if (storage /= NF90_CHUNKED .or. .not. present(chunksizes)) then
+            code = NF90_EINVAL
+            return
+        end if
+        rank = size(writers(slot)%variables(varid)%dimension_ids)
+        if (size(chunksizes) /= rank) then
+            code = NF90_EINVAL
+            return
+        end if
+        do i = 1, rank
+            length = int(writers(slot)%dimensions( &
+                writers(slot)%variables(varid)%dimension_ids(rank - i + 1) + 1)%length)
+            if (chunksizes(i) /= length) code = NF90_ENOTSUPPORT
+        end do
+    end function nf90_def_var_chunking
+
+    integer function nf90_enddef(group_ncid) result(code)
+        integer, intent(in) :: group_ncid
+        integer :: ncid
         type(fortio_status_t) :: status
+        ncid = slot_of(group_ncid)
 
         if (.not. valid_writer(ncid)) then
             code = NF90_EBADID
@@ -298,8 +384,10 @@ contains
         code = finish_status(status)
     end function nf90_enddef
 
-    integer function nf90_redef(ncid) result(code)
-        integer, intent(in) :: ncid
+    integer function nf90_redef(group_ncid) result(code)
+        integer, intent(in) :: group_ncid
+        integer :: ncid
+        ncid = slot_of(group_ncid)
 
         if (.not. valid_writer(ncid)) then
             code = NF90_EBADID
@@ -313,36 +401,288 @@ contains
         integer, intent(in) :: ncid
         character(len=*), intent(in) :: name
         integer, intent(out) :: new_ncid
+        type(fortio_status_t) :: status
+        integer :: slot
 
-        associate(unused_name => name)
-        end associate
         new_ncid = -1
-        if (.not. valid_writer(ncid)) then
+        slot = slot_of(ncid)
+        if (.not. valid_writer(slot)) then
             code = NF90_EBADID
-        else
-            code = NF90_ENOTSUPPORT
+            return
         end if
+        if (.not. writing_netcdf4(slot)) then
+            code = NF90_ENOTSUPPORT
+            return
+        end if
+        if (.not. valid_object_name(name)) then
+            code = NF90_EINVAL
+            return
+        end if
+        call writers(slot)%define_group(group_prefix(ncid)//trim(name), status)
+        code = finish_status(status)
+        if (code == NF90_NOERR) new_ncid = group_handle(slot, group_prefix(ncid)//trim(name))
+        if (new_ncid < 0 .and. code == NF90_NOERR) code = NF90_ENOTSUPPORT
     end function nf90_def_grp
 
     integer function nf90_inq_ncid(ncid, name, group_ncid) result(code)
         integer, intent(in) :: ncid
         character(len=*), intent(in) :: name
         integer, intent(out) :: group_ncid
+        character(len=:), allocatable :: path
+        integer :: slot, i
+        logical :: found
 
-        associate(unused_name => name)
-        end associate
         group_ncid = -1
-        if (.not. valid_id(ncid)) then
+        slot = slot_of(ncid)
+        if (.not. valid_id(slot)) then
             code = NF90_EBADID
-        else
-            code = NF90_ENOTSUPPORT
+            return
         end if
+        ! A classic file has no groups at all, as NC_ENOTNC4 in netCDF-C.
+        if ((writing(slot) .and. .not. writing_netcdf4(slot)) .or. &
+            (.not. writing(slot) .and. .not. netcdf4_reading(slot))) then
+            code = NF90_ENOTSUPPORT
+            return
+        end if
+        path = group_prefix(ncid)//trim(name)
+        found = .false.
+        if (writing(slot)) then
+            if (allocated(writers(slot)%groups)) then
+                do i = 1, size(writers(slot)%groups)
+                    if (writers(slot)%groups(i)%path == path) found = .true.
+                end do
+            end if
+        else if (netcdf4_reading(slot)) then
+            do i = 1, size(netcdf4_files(slot)%groups)
+                if (netcdf4_files(slot)%groups(i)%path == path) found = .true.
+            end do
+        end if
+        if (.not. found) then
+            code = NF90_ENOGRP
+            return
+        end if
+        group_ncid = group_handle(slot, path)
+        code = NF90_NOERR
+        if (group_ncid < 0) code = NF90_ENOTSUPPORT
     end function nf90_inq_ncid
 
-    integer function nf90_inq_varid(ncid, name, varid) result(code)
+    !> Dimension lengths of variable `varid` in file (C) order, while writing
+    !> as well as while reading. The C interface sizes its buffers with it.
+    integer function fortio_variable_shape(ncid, varid, lengths) result(code)
+        integer, intent(in) :: ncid, varid
+        integer(int64), allocatable, intent(out) :: lengths(:)
+        integer :: slot, i
+        integer, allocatable :: ids(:)
+
+        allocate(lengths(0))
+        slot = slot_of(ncid)
+        code = NF90_EBADID
+        if (.not. valid_id(slot)) return
+        code = NF90_ENOTVAR
+        if (writing(slot)) then
+            if (varid < 1 .or. varid > size(writers(slot)%variables)) return
+            ids = writers(slot)%variables(varid)%dimension_ids
+            lengths = [(writers(slot)%dimensions(ids(i) + 1)%length, i = 1, size(ids))]
+        else if (netcdf4_reading(slot)) then
+            if (varid < 1 .or. varid > size(netcdf4_files(slot)%variables)) return
+            ids = netcdf4_files(slot)%variables(varid)%dimension_ids
+            lengths = [(netcdf4_files(slot)%dimensions(ids(i) + 1)%length, i = 1, size(ids))]
+        else
+            if (varid < 1 .or. varid > size(files(slot)%variables)) return
+            ids = files(slot)%variables(varid)%dimension_ids
+            deallocate(lengths)
+            allocate(lengths(size(ids)))
+            do i = 1, size(ids)
+                if (files(slot)%dimensions(ids(i) + 1)%unlimited) then
+                    lengths(i) = files(slot)%record_count
+                else
+                    lengths(i) = files(slot)%dimensions(ids(i) + 1)%length
+                end if
+            end do
+        end if
+        code = NF90_NOERR
+    end function fortio_variable_shape
+
+    !> All values of numeric variable `varid` as doubles in file (C) order,
+    !> for any rank. Classic integer variables of rank > 1 are not covered.
+    integer function fortio_get_var_flat(ncid, varid, values) result(code)
+        integer, intent(in) :: ncid, varid
+        real(real64), allocatable, intent(out) :: values(:)
+        type(fortio_status_t) :: status
+        integer, allocatable :: source_shape(:)
+        integer(int32), allocatable :: integers(:)
+        real(real64), allocatable :: r2(:, :), r3(:, :, :), r4(:, :, :, :)
+        integer :: slot, rank
+
+        allocate(values(0))
+        slot = slot_of(ncid)
+        if (.not. prepare_get(slot, varid, status)) then
+            code = status%code
+            return
+        end if
+        if (netcdf4_reading(slot)) then
+            call read_netcdf4_r64_flat(netcdf4_files(slot), varid, values, source_shape, status)
+            code = finish_status(status)
+            return
+        end if
+        rank = size(files(slot)%variable_shape(varid))
+        associate(name => files(slot)%variables(varid)%name)
+            if (files(slot)%variables(varid)%type_code == NF90_INT) then
+                if (rank > 1) then
+                    code = NF90_ENOTSUPPORT
+                    return
+                end if
+                call files(slot)%read_i32_1(name, integers, status)
+                if (status%ok()) values = real(integers, real64)
+            else
+                select case (rank)
+                case (0)
+                    deallocate(values)
+                    allocate(values(1))
+                    call files(slot)%read_r64_scalar(name, values(1), status)
+                case (1)
+                    call files(slot)%read_r64_1(name, values, status)
+                case (2)
+                    call files(slot)%read_r64_2(name, r2, status)
+                    if (status%ok()) values = reshape(r2, [size(r2)])
+                case (3)
+                    call files(slot)%read_r64_3(name, r3, status)
+                    if (status%ok()) values = reshape(r3, [size(r3)])
+                case (4)
+                    call files(slot)%read_r64_4(name, r4, status)
+                    if (status%ok()) values = reshape(r4, [size(r4)])
+                case default
+                    code = NF90_ENOTSUPPORT
+                    return
+                end select
+            end if
+        end associate
+        code = finish_status(status)
+    end function fortio_get_var_flat
+
+    !> The root group of the file that group `ncid` belongs to.
+    integer function fortio_root_ncid(ncid) result(root)
         integer, intent(in) :: ncid
+
+        root = slot_of(ncid)
+        if (root == 0) root = -1
+    end function fortio_root_ncid
+
+    !> Length of dimension `dimid` (1-based) while writing or reading.
+    integer function fortio_dimension_length(ncid, dimid, length) result(code)
+        integer, intent(in) :: ncid, dimid
+        integer(int64), intent(out) :: length
+        integer :: slot, value
+
+        length = 0
+        slot = slot_of(ncid)
+        if (valid_id(slot)) then
+            if (writing(slot)) then
+                code = NF90_EBADDIM
+                if (dimid < 1 .or. dimid > size(writers(slot)%dimensions)) return
+                length = writers(slot)%dimensions(dimid)%length
+                code = NF90_NOERR
+                return
+            end if
+        end if
+        code = nf90_inquire_dimension(ncid, dimid, len=value)
+        if (code == NF90_NOERR) length = value
+    end function fortio_dimension_length
+
+    !> File slot of a root or group id, 0 for an unknown id.
+    integer function slot_of(ncid) result(slot)
+        integer, intent(in) :: ncid
+
+        slot = 0
+        if (ncid >= 1 .and. ncid <= MAX_OPEN_FILES) then
+            slot = ncid
+        else if (ncid > MAX_OPEN_FILES .and. ncid <= MAX_OPEN_FILES + MAX_GROUP_HANDLES) then
+            slot = group_handles(ncid - MAX_OPEN_FILES)%slot
+        end if
+    end function slot_of
+
+    !> Path of the group of `ncid` followed by "/", empty for the root group.
+    function group_prefix(ncid) result(prefix)
+        integer, intent(in) :: ncid
+        character(len=:), allocatable :: prefix
+
+        prefix = ""
+        if (ncid > MAX_OPEN_FILES .and. ncid <= MAX_OPEN_FILES + MAX_GROUP_HANDLES) then
+            if (group_handles(ncid - MAX_OPEN_FILES)%slot > 0) &
+                prefix = group_handles(ncid - MAX_OPEN_FILES)%path//"/"
+        end if
+    end function group_prefix
+
+    !> The handle of group `path` in file `slot`, created on first use.
+    integer function group_handle(slot, path) result(ncid)
+        integer, intent(in) :: slot
+        character(len=*), intent(in) :: path
+        integer :: k, free
+
+        ncid = -1
+        free = 0
+        call handle_table_lock()
+        do k = 1, MAX_GROUP_HANDLES
+            if (group_handles(k)%slot == slot) then
+                if (group_handles(k)%path == path) then
+                    ncid = MAX_OPEN_FILES + k
+                    call handle_table_unlock()
+                    return
+                end if
+            else if (group_handles(k)%slot == 0 .and. free == 0) then
+                free = k
+            end if
+        end do
+        if (free /= 0) then
+            group_handles(free)%slot = slot
+            group_handles(free)%path = path
+            ncid = MAX_OPEN_FILES + free
+        end if
+        call handle_table_unlock()
+    end function group_handle
+
+    subroutine release_group_handles(slot)
+        integer, intent(in) :: slot
+        integer :: k
+
+        do k = 1, MAX_GROUP_HANDLES
+            if (group_handles(k)%slot /= slot) cycle
+            group_handles(k)%slot = 0
+            if (allocated(group_handles(k)%path)) deallocate(group_handles(k)%path)
+        end do
+    end subroutine release_group_handles
+
+    !> The last path component of a stored name.
+    function leaf_name(path) result(leaf)
+        character(len=*), intent(in) :: path
+        character(len=:), allocatable :: leaf
+
+        leaf = path(scan(path, "/", back=.true.) + 1:)
+    end function leaf_name
+
+    !> The stored name of attribute `name` of `varid` in group `ncid`: global
+    !> attributes of a group carry the group path.
+    function attribute_key(ncid, varid, name) result(key)
+        integer, intent(in) :: ncid, varid
+        character(len=*), intent(in) :: name
+        character(len=:), allocatable :: key
+
+        key = trim(name)
+        if (varid == NF90_GLOBAL) key = group_prefix(ncid)//trim(name)
+    end function attribute_key
+
+    pure logical function valid_object_name(name)
+        character(len=*), intent(in) :: name
+
+        valid_object_name = len_trim(name) > 0 .and. index(name, "/") == 0
+    end function valid_object_name
+
+    integer function nf90_inq_varid(group_ncid, name, varid) result(code)
+        integer, intent(in) :: group_ncid
+        integer :: ncid
         character(len=*), intent(in) :: name
         integer, intent(out) :: varid
+        ncid = slot_of(group_ncid)
 
         if (.not. valid_id(ncid)) then
             code = NF90_EBADID
@@ -350,14 +690,14 @@ contains
             return
         end if
         if (writing(ncid)) then
-            varid = writer_variable_id(ncid, name)
+            varid = writer_variable_id(ncid, group_prefix(group_ncid)//trim(name))
             if (varid < 0) then
                 code = NF90_ENOTVAR
                 return
             end if
         else
             if (netcdf4_reading(ncid)) then
-                varid = netcdf4_variable_id(netcdf4_files(ncid), name)
+                varid = netcdf4_variable_id(netcdf4_files(ncid), group_prefix(group_ncid)//trim(name))
             else
                 varid = files(ncid)%variable_id(name)
             end if
@@ -370,18 +710,42 @@ contains
         code = NF90_NOERR
     end function nf90_inq_varid
 
-    integer function nf90_inq_dimid(ncid, name, dimid) result(code)
-        integer, intent(in) :: ncid
+    integer function nf90_inq_dimid(group_ncid, name, dimid) result(code)
+        integer, intent(in) :: group_ncid
+        integer :: ncid
+        character(len=:), allocatable :: prefix
         character(len=*), intent(in) :: name
         integer, intent(out) :: dimid
+        ncid = slot_of(group_ncid)
 
+        if (valid_writer(ncid)) then
+            ! While writing as well: the group's dimension or its parents'.
+            prefix = group_prefix(group_ncid)
+            do
+                dimid = writer_dimension_id(ncid, prefix//trim(name))
+                if (dimid > 0 .or. len(prefix) == 0) exit
+                prefix = prefix(:scan(prefix(:len(prefix) - 1), "/", back=.true.))
+            end do
+            code = NF90_NOERR
+            if (dimid <= 0) then
+                code = NF90_EBADDIM
+                dimid = -1
+            end if
+            return
+        end if
         if (.not. valid_reader(ncid)) then
             code = NF90_EBADID
             dimid = -1
             return
         end if
         if (netcdf4_reading(ncid)) then
-            dimid = netcdf4_dimension_id(netcdf4_files(ncid), name)
+            ! A dimension of the group or of any group above it, nearest first.
+            prefix = group_prefix(group_ncid)
+            do
+                dimid = netcdf4_dimension_id(netcdf4_files(ncid), prefix//trim(name))
+                if (dimid /= 0 .or. len(prefix) == 0) exit
+                prefix = prefix(:scan(prefix(:len(prefix) - 1), "/", back=.true.))
+            end do
         else
             dimid = files(ncid)%dimension_id(name)
         end if
@@ -393,10 +757,12 @@ contains
         end if
     end function nf90_inq_dimid
 
-    integer function nf90_inquire_dimension(ncid, dimid, name, len) result(code)
-        integer, intent(in) :: ncid, dimid
+    integer function nf90_inquire_dimension(group_ncid, dimid, name, len) result(code)
+        integer, intent(in) :: group_ncid, dimid
+        integer :: ncid
         character(len=*), intent(out), optional :: name
         integer, intent(out), optional :: len
+        ncid = slot_of(group_ncid)
 
         if (.not. valid_reader(ncid)) then
             code = NF90_EBADID
@@ -407,7 +773,7 @@ contains
                 code = NF90_EBADDIM
                 return
             end if
-            if (present(name)) name = netcdf4_files(ncid)%dimensions(dimid)%name
+            if (present(name)) name = leaf_name(netcdf4_files(ncid)%dimensions(dimid)%name)
             if (present(len)) len = int(netcdf4_files(ncid)%dimensions(dimid)%length)
             code = NF90_NOERR
             return
@@ -427,13 +793,39 @@ contains
         code = NF90_NOERR
     end function nf90_inquire_dimension
 
-    integer function nf90_inquire_variable(ncid, varid, name, xtype, ndims, dimids, &
+    integer function nf90_inquire_variable(group_ncid, varid, name, xtype, ndims, dimids, &
             natts) result(code)
-        integer, intent(in) :: ncid, varid
+        integer, intent(in) :: group_ncid, varid
+        integer :: ncid
         character(len=*), intent(out), optional :: name
         integer, intent(out), optional :: xtype, ndims, dimids(:), natts
         integer :: rank, i
+        ncid = slot_of(group_ncid)
 
+        if (valid_writer(ncid)) then
+            if (varid < 1 .or. varid > size(writers(ncid)%variables)) then
+                code = NF90_ENOTVAR
+                return
+            end if
+            associate(variable => writers(ncid)%variables(varid))
+                rank = size(variable%dimension_ids)
+                if (present(name)) name = leaf_name(variable%name)
+                if (present(xtype)) xtype = variable%type_code
+                if (present(ndims)) ndims = rank
+                if (present(natts)) natts = size(variable%attributes)
+                if (present(dimids)) then
+                    if (size(dimids) < rank) then
+                        code = NF90_EINVAL
+                        return
+                    end if
+                    do i = 1, rank
+                        dimids(i) = variable%dimension_ids(rank - i + 1) + 1
+                    end do
+                end if
+            end associate
+            code = NF90_NOERR
+            return
+        end if
         if (.not. valid_reader(ncid)) then
             code = NF90_EBADID
             return
@@ -464,25 +856,29 @@ contains
         code = NF90_NOERR
     end function nf90_inquire_variable
 
-    integer function nf90_inquire_attribute(ncid, varid, name, xtype, len) result(code)
-        integer, intent(in) :: ncid, varid
+    integer function nf90_inquire_attribute(group_ncid, varid, name, xtype, len) result(code)
+        integer, intent(in) :: group_ncid, varid
+        integer :: ncid
         character(len=*), intent(in) :: name
         integer, intent(out), optional :: xtype, len
         integer :: attribute_id
+        ncid = slot_of(group_ncid)
 
-        code = find_attribute(ncid, varid, name, attribute_id)
+        code = find_attribute(ncid, varid, attribute_key(group_ncid, varid, name), attribute_id)
         if (code /= NF90_NOERR) return
         if (present(xtype)) xtype = attribute_type(ncid, varid, attribute_id)
         if (present(len)) len = attribute_length(ncid, varid, attribute_id)
     end function nf90_inquire_attribute
 
-    integer function get_att_text(ncid, varid, name, value) result(code)
-        integer, intent(in) :: ncid, varid
+    integer function get_att_text(group_ncid, varid, name, value) result(code)
+        integer, intent(in) :: group_ncid, varid
+        integer :: ncid
         character(len=*), intent(in) :: name
         character(len=*), intent(out) :: value
         integer :: attribute_id, i, count
+        ncid = slot_of(group_ncid)
 
-        code = find_attribute(ncid, varid, name, attribute_id)
+        code = find_attribute(ncid, varid, attribute_key(group_ncid, varid, name), attribute_id)
         if (code /= NF90_NOERR) return
         if (attribute_type(ncid, varid, attribute_id) /= NF90_CHAR) then
             code = NF90_EINVAL
@@ -495,24 +891,28 @@ contains
         end do
     end function get_att_text
 
-    integer function get_att_i32_scalar(ncid, varid, name, value) result(code)
-        integer, intent(in) :: ncid, varid
+    integer function get_att_i32_scalar(group_ncid, varid, name, value) result(code)
+        integer, intent(in) :: group_ncid, varid
+        integer :: ncid
         character(len=*), intent(in) :: name
         integer(int32), intent(out) :: value
         integer(int32) :: temporary(1)
+        ncid = slot_of(group_ncid)
 
-        code = get_att_i32_rank1(ncid, varid, name, temporary)
+        code = get_att_i32_rank1(group_ncid, varid, name, temporary)
         if (code == NF90_NOERR) value = temporary(1)
     end function get_att_i32_scalar
 
-    integer function get_att_i32_rank1(ncid, varid, name, value) result(code)
-        integer, intent(in) :: ncid, varid
+    integer function get_att_i32_rank1(group_ncid, varid, name, value) result(code)
+        integer, intent(in) :: group_ncid, varid
+        integer :: ncid
         character(len=*), intent(in) :: name
         integer(int32), intent(out) :: value(:)
         integer(int64) :: wide
         integer :: attribute_id, i, width
+        ncid = slot_of(group_ncid)
 
-        code = find_attribute(ncid, varid, name, attribute_id)
+        code = find_attribute(ncid, varid, attribute_key(group_ncid, varid, name), attribute_id)
         if (code /= NF90_NOERR) return
         if (size(value) /= attribute_length(ncid, varid, attribute_id)) then
             code = NF90_EINVAL
@@ -549,18 +949,21 @@ contains
         end select
     end function get_att_i32_rank1
 
-    integer function get_att_r64_scalar(ncid, varid, name, value) result(code)
-        integer, intent(in) :: ncid, varid
+    integer function get_att_r64_scalar(group_ncid, varid, name, value) result(code)
+        integer, intent(in) :: group_ncid, varid
+        integer :: ncid
         character(len=*), intent(in) :: name
         real(real64), intent(out) :: value
         real(real64) :: temporary(1)
+        ncid = slot_of(group_ncid)
 
-        code = get_att_r64_rank1(ncid, varid, name, temporary)
+        code = get_att_r64_rank1(group_ncid, varid, name, temporary)
         if (code == NF90_NOERR) value = temporary(1)
     end function get_att_r64_scalar
 
-    integer function get_att_r64_rank1(ncid, varid, name, value) result(code)
-        integer, intent(in) :: ncid, varid
+    integer function get_att_r64_rank1(group_ncid, varid, name, value) result(code)
+        integer, intent(in) :: group_ncid, varid
+        integer :: ncid
         character(len=*), intent(in) :: name
         real(real64), intent(out) :: value(:)
         integer(int8) :: bytes4(4), bytes8(8)
@@ -568,8 +971,9 @@ contains
         integer(int64) :: bits64
         real(real32) :: value32
         integer :: attribute_id, i, j, offset
+        ncid = slot_of(group_ncid)
 
-        code = find_attribute(ncid, varid, name, attribute_id)
+        code = find_attribute(ncid, varid, attribute_key(group_ncid, varid, name), attribute_id)
         if (code /= NF90_NOERR) return
         if (size(value) /= attribute_length(ncid, varid, attribute_id)) then
             code = NF90_EINVAL
@@ -609,11 +1013,13 @@ contains
         end select
     end function get_att_r64_rank1
 
-    integer function put_att_text(ncid, varid, name, value) result(code)
-        integer, intent(in) :: ncid, varid
+    integer function put_att_text(group_ncid, varid, name, value) result(code)
+        integer, intent(in) :: group_ncid, varid
+        integer :: ncid
         character(len=*), intent(in) :: name, value
         type(fortio_status_t) :: status
         integer :: writer_varid
+        ncid = slot_of(group_ncid)
 
         if (.not. valid_writer(ncid)) then
             code = NF90_EBADID
@@ -625,24 +1031,28 @@ contains
             return
         end if
         writer_varid = compatibility_writer_varid(varid)
-        call writers(ncid)%put_attribute_text(writer_varid, name, trim(value), status)
+        call writers(ncid)%put_attribute_text(writer_varid, attribute_key(group_ncid, varid, name), trim(value), status)
         code = finish_status(status)
     end function put_att_text
 
-    integer function put_att_i32_scalar(ncid, varid, name, value) result(code)
-        integer, intent(in) :: ncid, varid
+    integer function put_att_i32_scalar(group_ncid, varid, name, value) result(code)
+        integer, intent(in) :: group_ncid, varid
+        integer :: ncid
         character(len=*), intent(in) :: name
         integer(int32), intent(in) :: value
+        ncid = slot_of(group_ncid)
 
-        code = put_att_i32_rank1(ncid, varid, name, [value])
+        code = put_att_i32_rank1(group_ncid, varid, name, [value])
     end function put_att_i32_scalar
 
-    integer function put_att_i32_rank1(ncid, varid, name, values) result(code)
-        integer, intent(in) :: ncid, varid
+    integer function put_att_i32_rank1(group_ncid, varid, name, values) result(code)
+        integer, intent(in) :: group_ncid, varid
+        integer :: ncid
         character(len=*), intent(in) :: name
         integer(int32), intent(in) :: values(:)
         type(fortio_status_t) :: status
         integer :: writer_varid
+        ncid = slot_of(group_ncid)
 
         if (.not. valid_writer(ncid)) then
             code = NF90_EBADID
@@ -653,16 +1063,18 @@ contains
             return
         end if
         writer_varid = compatibility_writer_varid(varid)
-        call writers(ncid)%put_attribute_i32(writer_varid, name, values, status)
+        call writers(ncid)%put_attribute_i32(writer_varid, attribute_key(group_ncid, varid, name), values, status)
         code = finish_status(status)
     end function put_att_i32_rank1
 
-    integer function put_att_i64_scalar(ncid, varid, name, value) result(code)
-        integer, intent(in) :: ncid, varid
+    integer function put_att_i64_scalar(group_ncid, varid, name, value) result(code)
+        integer, intent(in) :: group_ncid, varid
+        integer :: ncid
         character(len=*), intent(in) :: name
         integer(int64), intent(in) :: value
         type(fortio_status_t) :: status
         integer :: writer_varid
+        ncid = slot_of(group_ncid)
 
         if (value < -9007199254740992_int64 .or. value > 9007199254740992_int64) then
             code = NF90_EINVAL
@@ -673,32 +1085,36 @@ contains
             return
         end if
         writer_varid = compatibility_writer_varid(varid)
-        call writers(ncid)%put_attribute_r64(writer_varid, name, &
+        call writers(ncid)%put_attribute_r64(writer_varid, attribute_key(group_ncid, varid, name), &
             [real(value, real64)], status)
         code = finish_status(status)
     end function put_att_i64_scalar
 
-    integer function put_att_r64_scalar(ncid, varid, name, value) result(code)
-        integer, intent(in) :: ncid, varid
+    integer function put_att_r64_scalar(group_ncid, varid, name, value) result(code)
+        integer, intent(in) :: group_ncid, varid
+        integer :: ncid
         character(len=*), intent(in) :: name
         real(real64), intent(in) :: value
+        ncid = slot_of(group_ncid)
 
-        code = put_att_r64_rank1(ncid, varid, name, [value])
+        code = put_att_r64_rank1(group_ncid, varid, name, [value])
     end function put_att_r64_scalar
 
-    integer function put_att_r64_rank1(ncid, varid, name, values) result(code)
-        integer, intent(in) :: ncid, varid
+    integer function put_att_r64_rank1(group_ncid, varid, name, values) result(code)
+        integer, intent(in) :: group_ncid, varid
+        integer :: ncid
         character(len=*), intent(in) :: name
         real(real64), intent(in) :: values(:)
         type(fortio_status_t) :: status
         integer :: writer_varid
+        ncid = slot_of(group_ncid)
 
         if (.not. valid_writer(ncid)) then
             code = NF90_EBADID
             return
         end if
         writer_varid = compatibility_writer_varid(varid)
-        call writers(ncid)%put_attribute_r64(writer_varid, name, values, status)
+        call writers(ncid)%put_attribute_r64(writer_varid, attribute_key(group_ncid, varid, name), values, status)
         code = finish_status(status)
     end function put_att_r64_rank1
 
@@ -709,12 +1125,14 @@ contains
         if (varid == NF90_GLOBAL) writer_varid = -1
     end function compatibility_writer_varid
 
-    integer function get_i32_scalar(ncid, varid, value) result(code)
-        integer, intent(in) :: ncid, varid
+    integer function get_i32_scalar(group_ncid, varid, value) result(code)
+        integer, intent(in) :: group_ncid, varid
+        integer :: ncid
         integer(int32), intent(out) :: value
         type(fortio_status_t) :: status
         real(real64), allocatable :: temporary(:)
         integer, allocatable :: source_shape(:)
+        ncid = slot_of(group_ncid)
 
         if (.not. prepare_get(ncid, varid, status)) then
             code = status%code
@@ -736,11 +1154,13 @@ contains
         code = finish_status(status)
     end function get_i32_scalar
 
-    integer function get_char_scalar(ncid, varid, value) result(code)
-        integer, intent(in) :: ncid, varid
+    integer function get_char_scalar(group_ncid, varid, value) result(code)
+        integer, intent(in) :: group_ncid, varid
+        integer :: ncid
         character(len=*), intent(out) :: value
         type(fortio_status_t) :: status
         character(len=:), allocatable :: text
+        ncid = slot_of(group_ncid)
 
         if (.not. prepare_get(ncid, varid, status)) then
             code = status%code
@@ -761,12 +1181,14 @@ contains
         code = finish_status(status)
     end function get_char_scalar
 
-    integer function get_char_rank1(ncid, varid, value) result(code)
-        integer, intent(in) :: ncid, varid
+    integer function get_char_rank1(group_ncid, varid, value) result(code)
+        integer, intent(in) :: group_ncid, varid
+        integer :: ncid
         character(len=*), intent(out) :: value(:)
         type(fortio_status_t) :: status
         character(len=:), allocatable :: text
         integer :: i, n
+        ncid = slot_of(group_ncid)
 
         if (.not. prepare_get(ncid, varid, status)) then
             code = status%code
@@ -791,8 +1213,9 @@ contains
         code = finish_status(status)
     end function get_char_rank1
 
-    integer function get_i32_rank1(ncid, varid, value, start, count) result(code)
-        integer, intent(in) :: ncid, varid
+    integer function get_i32_rank1(group_ncid, varid, value, start, count) result(code)
+        integer, intent(in) :: group_ncid, varid
+        integer :: ncid
         integer(int32), intent(out) :: value(:)
         integer, intent(in), optional :: start(:), count(:)
         integer(int32), allocatable :: temporary(:)
@@ -800,6 +1223,7 @@ contains
         type(fortio_status_t) :: status
         integer :: first(1), last(1)
         integer, allocatable :: source_shape(:)
+        ncid = slot_of(group_ncid)
 
         if (.not. prepare_get(ncid, varid, status)) then
             code = status%code
@@ -832,12 +1256,14 @@ contains
         code = finish_status(status)
     end function get_i32_rank1
 
-    integer function get_r64_scalar(ncid, varid, value) result(code)
-        integer, intent(in) :: ncid, varid
+    integer function get_r64_scalar(group_ncid, varid, value) result(code)
+        integer, intent(in) :: group_ncid, varid
+        integer :: ncid
         real(real64), intent(out) :: value
         type(fortio_status_t) :: status
         real(real64), allocatable :: temporary(:)
         integer, allocatable :: source_shape(:)
+        ncid = slot_of(group_ncid)
 
         if (.not. prepare_get(ncid, varid, status)) then
             code = status%code
@@ -859,14 +1285,16 @@ contains
         code = finish_status(status)
     end function get_r64_scalar
 
-    integer function get_r64_rank1(ncid, varid, value, start, count, map) result(code)
-        integer, intent(in) :: ncid, varid
+    integer function get_r64_rank1(group_ncid, varid, value, start, count, map) result(code)
+        integer, intent(in) :: group_ncid, varid
+        integer :: ncid
         real(real64), intent(out) :: value(:)
         integer, intent(in), optional :: start(:), count(:), map(:)
         real(real64), allocatable :: temporary(:), mapped(:)
         type(fortio_status_t) :: status
         integer :: first(1), last(1)
         integer, allocatable :: source_shape(:)
+        ncid = slot_of(group_ncid)
 
         if (.not. prepare_get(ncid, varid, status)) then
             code = status%code
@@ -903,14 +1331,16 @@ contains
         code = finish_status(status)
     end function get_r64_rank1
 
-    integer function get_r64_rank2(ncid, varid, value, start, count, map) result(code)
-        integer, intent(in) :: ncid, varid
+    integer function get_r64_rank2(group_ncid, varid, value, start, count, map) result(code)
+        integer, intent(in) :: group_ncid, varid
+        integer :: ncid
         real(real64), intent(out) :: value(:, :)
         integer, intent(in), optional :: start(:), count(:), map(:)
         real(real64), allocatable :: temporary(:, :), selected(:, :), mapped(:), flat(:)
         type(fortio_status_t) :: status
         integer :: first(2), last(2)
         integer, allocatable :: source_shape(:)
+        ncid = slot_of(group_ncid)
 
         if (.not. prepare_get(ncid, varid, status)) then
             code = status%code
@@ -953,14 +1383,16 @@ contains
         code = finish_status(status)
     end function get_r64_rank2
 
-    integer function get_r64_rank3(ncid, varid, value, start, count, map) result(code)
-        integer, intent(in) :: ncid, varid
+    integer function get_r64_rank3(group_ncid, varid, value, start, count, map) result(code)
+        integer, intent(in) :: group_ncid, varid
+        integer :: ncid
         real(real64), intent(out) :: value(:, :, :)
         integer, intent(in), optional :: start(:), count(:), map(:)
         real(real64), allocatable :: temporary(:, :, :), selected(:, :, :), mapped(:), flat(:)
         type(fortio_status_t) :: status
         integer :: first(3), last(3)
         integer, allocatable :: source_shape(:)
+        ncid = slot_of(group_ncid)
 
         if (.not. prepare_get(ncid, varid, status)) then
             code = status%code
@@ -998,8 +1430,9 @@ contains
         code = finish_status(status)
     end function get_r64_rank3
 
-    integer function get_r64_rank4(ncid, varid, value, start, count, map) result(code)
-        integer, intent(in) :: ncid, varid
+    integer function get_r64_rank4(group_ncid, varid, value, start, count, map) result(code)
+        integer, intent(in) :: group_ncid, varid
+        integer :: ncid
         real(real64), intent(out) :: value(:, :, :, :)
         integer, intent(in), optional :: start(:), count(:), map(:)
         real(real64), allocatable :: temporary(:, :, :, :), selected(:, :, :, :)
@@ -1007,6 +1440,7 @@ contains
         type(fortio_status_t) :: status
         integer :: first(4), last(4)
         integer, allocatable :: source_shape(:)
+        ncid = slot_of(group_ncid)
 
         if (.not. prepare_get(ncid, varid, status)) then
             code = status%code
@@ -1109,10 +1543,12 @@ contains
         converted = int(value, int32)
     end subroutine convert_r64_to_i32
 
-    integer function put_i32_scalar(ncid, varid, value) result(code)
-        integer, intent(in) :: ncid, varid
+    integer function put_i32_scalar(group_ncid, varid, value) result(code)
+        integer, intent(in) :: group_ncid, varid
+        integer :: ncid
         integer(int32), intent(in) :: value
         type(fortio_status_t) :: status
+        ncid = slot_of(group_ncid)
 
         if (.not. valid_writer(ncid)) then
             code = NF90_EBADID
@@ -1123,10 +1559,12 @@ contains
         code = finish_status(status)
     end function put_i32_scalar
 
-    integer function put_i8_rank1(ncid, varid, value) result(code)
-        integer, intent(in) :: ncid, varid
+    integer function put_i8_rank1(group_ncid, varid, value) result(code)
+        integer, intent(in) :: group_ncid, varid
+        integer :: ncid
         integer(int8), intent(in) :: value(:)
         type(fortio_status_t) :: status
+        ncid = slot_of(group_ncid)
 
         if (.not. valid_writer(ncid)) then
             code = NF90_EBADID
@@ -1136,10 +1574,12 @@ contains
         code = finish_status(status)
     end function put_i8_rank1
 
-    integer function put_char_scalar(ncid, varid, value) result(code)
-        integer, intent(in) :: ncid, varid
+    integer function put_char_scalar(group_ncid, varid, value) result(code)
+        integer, intent(in) :: group_ncid, varid
+        integer :: ncid
         character(len=*), intent(in) :: value
         type(fortio_status_t) :: status
+        ncid = slot_of(group_ncid)
 
         if (.not. valid_writer(ncid)) then
             code = NF90_EBADID
@@ -1150,10 +1590,12 @@ contains
         code = finish_status(status)
     end function put_char_scalar
 
-    integer function put_char_rank1(ncid, varid, value) result(code)
-        integer, intent(in) :: ncid, varid
+    integer function put_char_rank1(group_ncid, varid, value) result(code)
+        integer, intent(in) :: group_ncid, varid
+        integer :: ncid
         character(len=*), intent(in) :: value(:)
         type(fortio_status_t) :: status
+        ncid = slot_of(group_ncid)
 
         if (.not. valid_writer(ncid)) then
             code = NF90_EBADID
@@ -1163,10 +1605,12 @@ contains
         code = finish_status(status)
     end function put_char_rank1
 
-    integer function put_i32_rank1(ncid, varid, value) result(code)
-        integer, intent(in) :: ncid, varid
+    integer function put_i32_rank1(group_ncid, varid, value) result(code)
+        integer, intent(in) :: group_ncid, varid
+        integer :: ncid
         integer(int32), intent(in) :: value(:)
         type(fortio_status_t) :: status
+        ncid = slot_of(group_ncid)
 
         if (.not. valid_writer(ncid)) then
             code = NF90_EBADID
@@ -1176,10 +1620,12 @@ contains
         code = finish_status(status)
     end function put_i32_rank1
 
-    integer function put_i32_rank2(ncid, varid, value) result(code)
-        integer, intent(in) :: ncid, varid
+    integer function put_i32_rank2(group_ncid, varid, value) result(code)
+        integer, intent(in) :: group_ncid, varid
+        integer :: ncid
         integer(int32), intent(in) :: value(:, :)
         type(fortio_status_t) :: status
+        ncid = slot_of(group_ncid)
 
         if (.not. valid_writer(ncid)) then
             code = NF90_EBADID
@@ -1189,10 +1635,12 @@ contains
         code = finish_status(status)
     end function put_i32_rank2
 
-    integer function put_r64_scalar(ncid, varid, value) result(code)
-        integer, intent(in) :: ncid, varid
+    integer function put_r64_scalar(group_ncid, varid, value) result(code)
+        integer, intent(in) :: group_ncid, varid
+        integer :: ncid
         real(real64), intent(in) :: value
         type(fortio_status_t) :: status
+        ncid = slot_of(group_ncid)
 
         if (.not. valid_writer(ncid)) then
             code = NF90_EBADID
@@ -1203,11 +1651,13 @@ contains
         code = finish_status(status)
     end function put_r64_scalar
 
-    integer function put_r64_rank1(ncid, varid, value, start, count) result(code)
-        integer, intent(in) :: ncid, varid
+    integer function put_r64_rank1(group_ncid, varid, value, start, count) result(code)
+        integer, intent(in) :: group_ncid, varid
+        integer :: ncid
         real(real64), intent(in) :: value(:)
         integer, intent(in), optional :: start(:), count(:)
         type(fortio_status_t) :: status
+        ncid = slot_of(group_ncid)
 
         if (.not. valid_writer(ncid)) then
             code = NF90_EBADID
@@ -1227,10 +1677,12 @@ contains
         code = finish_status(status)
     end function put_r64_rank1
 
-    integer function put_r64_rank2(ncid, varid, value) result(code)
-        integer, intent(in) :: ncid, varid
+    integer function put_r64_rank2(group_ncid, varid, value) result(code)
+        integer, intent(in) :: group_ncid, varid
+        integer :: ncid
         real(real64), intent(in) :: value(:, :)
         type(fortio_status_t) :: status
+        ncid = slot_of(group_ncid)
 
         if (.not. valid_writer(ncid)) then
             code = NF90_EBADID
@@ -1240,10 +1692,12 @@ contains
         code = finish_status(status)
     end function put_r64_rank2
 
-    integer function put_r64_rank3(ncid, varid, value) result(code)
-        integer, intent(in) :: ncid, varid
+    integer function put_r64_rank3(group_ncid, varid, value) result(code)
+        integer, intent(in) :: group_ncid, varid
+        integer :: ncid
         real(real64), intent(in) :: value(:, :, :)
         type(fortio_status_t) :: status
+        ncid = slot_of(group_ncid)
 
         if (.not. valid_writer(ncid)) then
             code = NF90_EBADID
@@ -1253,10 +1707,12 @@ contains
         code = finish_status(status)
     end function put_r64_rank3
 
-    integer function put_r64_rank4(ncid, varid, value) result(code)
-        integer, intent(in) :: ncid, varid
+    integer function put_r64_rank4(group_ncid, varid, value) result(code)
+        integer, intent(in) :: group_ncid, varid
+        integer :: ncid
         real(real64), intent(in) :: value(:, :, :, :)
         type(fortio_status_t) :: status
+        ncid = slot_of(group_ncid)
 
         if (.not. valid_writer(ncid)) then
             code = NF90_EBADID
@@ -1325,6 +1781,9 @@ contains
             deallocate(netcdf4_files(slot)%dimensions)
         if (allocated(netcdf4_files(slot)%variables)) &
             deallocate(netcdf4_files(slot)%variables)
+        if (allocated(netcdf4_files(slot)%groups)) deallocate(netcdf4_files(slot)%groups)
+        if (allocated(netcdf4_files(slot)%global_attributes)) &
+            deallocate(netcdf4_files(slot)%global_attributes)
     end subroutine close_netcdf4_reader
 
     subroutine release_slot(slot)
@@ -1332,8 +1791,24 @@ contains
 
         call handle_table_lock()
         in_use(slot) = .false.
+        call release_group_handles(slot)
         call handle_table_unlock()
     end subroutine release_slot
+
+    !> 1-based id of dimension `name` of a writer, 0 when there is none.
+    integer function writer_dimension_id(ncid, name) result(dimid)
+        integer, intent(in) :: ncid
+        character(len=*), intent(in) :: name
+        integer :: i
+
+        dimid = 0
+        do i = 1, size(writers(ncid)%dimensions)
+            if (writers(ncid)%dimensions(i)%name == trim(name)) then
+                dimid = i
+                return
+            end if
+        end do
+    end function writer_dimension_id
 
     integer function writer_variable_id(ncid, name) result(varid)
         integer, intent(in) :: ncid
@@ -1392,60 +1867,124 @@ contains
         if (.not. prepare_get) call status%set(NF90_ENOTVAR, "invalid variable ID")
     end function prepare_get
 
+    !> Groups, dimensions, variables and attributes of the whole file. Objects
+    !> below the root are named by their path, such as "a/b/x".
     subroutine load_netcdf4_metadata(file, status)
         type(netcdf4_file_t), intent(inout) :: file
         type(fortio_status_t), intent(inout) :: status
-        character(len=:), allocatable :: names(:)
-        logical, allocatable :: group_flags(:)
         type(hdf5_attribute_t), allocatable :: attributes(:)
-        integer(int64), allocatable :: dimensions(:)
-        logical :: is_group
-        integer :: i, dimension_id, maximum_dimension_id
-        integer :: type_class, element_size
+        integer :: maximum_dimension_id
 
         call status%clear()
-        call file%hdf5%list_children("", names, group_flags, status)
-        if (.not. status%ok()) return
+        allocate(file%groups(0), file%variables(0), file%global_attributes(0))
         call file%hdf5%get_attributes("", attributes, status)
         if (.not. status%ok()) return
         call convert_netcdf4_attributes(attributes, file%global_attributes)
         maximum_dimension_id = -1
-        do i = 1, size(names)
-            if (group_flags(i)) cycle
-            call file%hdf5%get_attributes(names(i), attributes, status)
-            if (.not. status%ok()) return
-            dimension_id = netcdf4_coordinate_id(attributes, "_Netcdf4Dimid")
-            maximum_dimension_id = max(maximum_dimension_id, dimension_id)
-        end do
+        call scan_netcdf4_dimension_ids(file, "", maximum_dimension_id, status)
+        if (.not. status%ok()) return
         allocate(file%dimensions(maximum_dimension_id + 1))
-        allocate(file%variables(0))
+        call load_netcdf4_group(file, "", status)
+    end subroutine load_netcdf4_metadata
+
+    recursive subroutine scan_netcdf4_dimension_ids(file, path, maximum_dimension_id, status)
+        type(netcdf4_file_t), intent(inout) :: file
+        character(len=*), intent(in) :: path
+        integer, intent(inout) :: maximum_dimension_id
+        type(fortio_status_t), intent(inout) :: status
+        character(len=:), allocatable :: names(:)
+        logical, allocatable :: group_flags(:)
+        type(hdf5_attribute_t), allocatable :: attributes(:)
+        integer :: i
+
+        call file%hdf5%list_children(path, names, group_flags, status)
+        if (.not. status%ok()) return
         do i = 1, size(names)
-            if (group_flags(i)) cycle
-            call file%hdf5%get_attributes(names(i), attributes, status)
+            if (group_flags(i)) then
+                call scan_netcdf4_dimension_ids(file, child_path(path, names(i)), &
+                    maximum_dimension_id, status)
+            else
+                call file%hdf5%get_attributes(child_path(path, names(i)), attributes, status)
+                if (status%ok()) maximum_dimension_id = max(maximum_dimension_id, &
+                    netcdf4_coordinate_id(attributes, "_Netcdf4Dimid"))
+            end if
+            if (.not. status%ok()) return
+        end do
+    end subroutine scan_netcdf4_dimension_ids
+
+    recursive subroutine load_netcdf4_group(file, path, status)
+        type(netcdf4_file_t), intent(inout) :: file
+        character(len=*), intent(in) :: path
+        type(fortio_status_t), intent(inout) :: status
+        character(len=:), allocatable :: names(:), name
+        logical, allocatable :: group_flags(:)
+        type(hdf5_attribute_t), allocatable :: attributes(:)
+        type(classic_attribute_t), allocatable :: group_attributes(:)
+        type(netcdf4_group_t), allocatable :: grown(:)
+        integer(int64), allocatable :: dimensions(:)
+        logical :: is_group
+        integer :: i, j, dimension_id, type_class, element_size
+
+        call file%hdf5%list_children(path, names, group_flags, status)
+        if (.not. status%ok()) return
+        do i = 1, size(names)
+            name = child_path(path, names(i))
+            if (group_flags(i)) then
+                allocate(grown(size(file%groups) + 1))
+                grown(:size(file%groups)) = file%groups
+                grown(size(grown))%path = name
+                call move_alloc(grown, file%groups)
+                ! Global attributes of a group are kept under the group path.
+                call file%hdf5%get_attributes(name, attributes, status)
+                if (.not. status%ok()) return
+                call convert_netcdf4_attributes(attributes, group_attributes)
+                do j = 1, size(group_attributes)
+                    group_attributes(j)%name = name//"/"//group_attributes(j)%name
+                end do
+                file%global_attributes = [file%global_attributes, group_attributes]
+                call load_netcdf4_group(file, name, status)
+                if (.not. status%ok()) return
+                cycle
+            end if
+            call file%hdf5%get_attributes(name, attributes, status)
             if (.not. status%ok()) return
             dimension_id = netcdf4_coordinate_id(attributes, "_Netcdf4Dimid")
-            call file%hdf5%describe(names(i), is_group, type_class, dimensions, status, &
+            call file%hdf5%describe(name, is_group, type_class, dimensions, status, &
                 element_size)
             if (.not. status%ok()) return
             if (dimension_id >= 0) then
-                file%dimensions(dimension_id + 1)%name = names(i)
+                file%dimensions(dimension_id + 1)%name = name
                 if (size(dimensions) /= 1) then
                     call status%set(NF90_EINVAL, "NetCDF-4 dimension scale is not rank one")
                     return
                 end if
                 file%dimensions(dimension_id + 1)%length = dimensions(1)
                 if (netcdf4_is_coordinate_variable(attributes, names(i))) then
-                    call append_netcdf4_variable(file, names(i), type_class, element_size, &
+                    call append_netcdf4_variable(file, name, type_class, element_size, &
                         attributes, status, dimension_id)
                     if (.not. status%ok()) return
                 end if
             else
-                call append_netcdf4_variable(file, names(i), type_class, element_size, &
+                ! Plain HDF5 files opened through this interface may hold
+                ! datasets without a NetCDF type below the root; skip those.
+                if (len(path) > 0 .and. netcdf4_type_code(type_class, element_size) == 0) cycle
+                call append_netcdf4_variable(file, name, type_class, element_size, &
                     attributes, status)
                 if (.not. status%ok()) return
             end if
         end do
-    end subroutine load_netcdf4_metadata
+    end subroutine load_netcdf4_group
+
+    pure function child_path(path, name) result(child)
+        character(len=*), intent(in) :: path, name
+        character(len=:), allocatable :: child
+
+        if (len(path) == 0) then
+            child = trim(name)
+        else
+            child = path//"/"//trim(name)
+        end if
+    end function child_path
 
     integer function netcdf4_coordinate_id(attributes, name) result(id)
         type(hdf5_attribute_t), intent(in) :: attributes(:)
@@ -1657,7 +2196,7 @@ contains
             return
         end if
         rank = size(file%variables(varid)%dimension_ids)
-        if (present(name)) name = file%variables(varid)%name
+        if (present(name)) name = leaf_name(file%variables(varid)%name)
         if (present(xtype)) xtype = file%variables(varid)%type_code
         if (present(ndims)) ndims = rank
         if (present(natts)) natts = 0

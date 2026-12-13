@@ -42,8 +42,14 @@ module fortio_netcdf_writer
         integer(int64) :: value_size = 0_int64
     end type writer_variable_t
 
+    !> A NetCDF-4 group by its path below the root, "a/b" for group b in a.
+    type, public :: writer_group_t
+        character(len=:), allocatable :: path
+    end type writer_group_t
+
     type, public :: classic_writer_t
         character(len=:), allocatable :: path
+        type(writer_group_t), allocatable :: groups(:)
         type(writer_dimension_t), allocatable :: dimensions(:)
         type(writer_variable_t), allocatable :: variables(:)
         type(writer_attribute_t), allocatable :: global_attributes(:)
@@ -51,6 +57,7 @@ module fortio_netcdf_writer
         logical :: opened = .false.
     contains
         procedure :: create => classic_writer_create
+        procedure :: define_group => classic_writer_define_group
         procedure :: define_dimension => classic_writer_define_dimension
         procedure :: define_variable => classic_writer_define_variable
         procedure :: end_definition => classic_writer_end_definition
@@ -86,10 +93,37 @@ contains
         if (allocated(this%dimensions)) deallocate(this%dimensions)
         if (allocated(this%variables)) deallocate(this%variables)
         if (allocated(this%global_attributes)) deallocate(this%global_attributes)
+        if (allocated(this%groups)) deallocate(this%groups)
         allocate(this%dimensions(0), this%variables(0), this%global_attributes(0))
+        allocate(this%groups(0))
         this%defining = .true.
         this%opened = .true.
     end subroutine classic_writer_create
+
+    !> Record group `path`. Dimensions, variables and attributes of a group are
+    !> named by their path, such as "a/b/x" for x in group b of group a.
+    subroutine classic_writer_define_group(this, path, status)
+        class(classic_writer_t), intent(inout) :: this
+        character(len=*), intent(in) :: path
+        type(fortio_status_t), intent(inout) :: status
+        type(writer_group_t), allocatable :: temporary(:)
+        integer :: count, i
+
+        call status%clear()
+        if (.not. this%opened .or. .not. this%defining) then
+            call status%set(FORTIO_ESTATE, "group definition requires define mode")
+            return
+        end if
+        if (.not. allocated(this%groups)) allocate(this%groups(0))
+        do i = 1, size(this%groups)
+            if (this%groups(i)%path == path) return
+        end do
+        count = size(this%groups)
+        allocate(temporary(count + 1))
+        if (count > 0) temporary(:count) = this%groups
+        temporary(count + 1)%path = path
+        call move_alloc(temporary, this%groups)
+    end subroutine classic_writer_define_group
 
     subroutine classic_writer_define_dimension(this, name, length, unlimited, id, status)
         class(classic_writer_t), intent(inout) :: this
@@ -486,6 +520,12 @@ contains
         if (.not. this%opened) return
         call writer%create(this%path, status)
         if (.not. status%ok()) return
+        if (allocated(this%groups)) then
+            do i = 1, size(this%groups)
+                call writer%define_group(this%groups(i)%path, status)
+                if (.not. status%ok()) return
+            end do
+        end if
         allocate(coordinate_variables(size(this%dimensions)), source=.false.)
         do i = 1, size(this%dimensions)
             do j = 1, size(this%variables)
@@ -608,30 +648,35 @@ contains
                 call writer%add_i32_attribute(dataset_name, attributes(i)%name, &
                     attributes(i)%values_i32, status)
             case (NC_DOUBLE)
-                call writer%add_r64_attribute(dataset_name, attributes(i)%name, &
-                    attributes(i)%values_r64(1), status)
+                call writer%add_r64_attribute_values(dataset_name, attributes(i)%name, &
+                    attributes(i)%values_r64, status)
             end select
             if (.not. status%ok()) return
         end do
     end subroutine copy_netcdf4_attributes
 
+    !> Global attributes, those of a group named by their path ("a/b/title").
     subroutine copy_netcdf4_root_attributes(writer, attributes, status)
         type(hdf5_writer_t), intent(inout) :: writer
         type(writer_attribute_t), intent(in) :: attributes(:)
         type(fortio_status_t), intent(inout) :: status
-        integer :: i
+        character(len=:), allocatable :: group, name
+        integer :: i, separator
 
         do i = 1, size(attributes)
+            separator = scan(attributes(i)%name, "/", back=.true.)
+            group = attributes(i)%name(:max(0, separator - 1))
+            name = attributes(i)%name(separator + 1:)
             select case (attributes(i)%type_code)
             case (NC_CHAR)
-                call writer%add_root_text_attribute(attributes(i)%name, &
-                    attributes(i)%value_text, status)
+                call writer%add_root_text_attribute(name, attributes(i)%value_text, status, &
+                    group=group)
             case (NC_INT)
-                call writer%add_root_i32_attribute(attributes(i)%name, &
-                    attributes(i)%values_i32, status)
+                call writer%add_root_i32_attribute(name, attributes(i)%values_i32, status, &
+                    group=group)
             case (NC_DOUBLE)
-                call writer%add_root_r64_attribute(attributes(i)%name, &
-                    attributes(i)%values_r64(1), status)
+                call writer%add_root_r64_attribute_values(name, attributes(i)%values_r64, &
+                    status, group=group)
             end select
             if (.not. status%ok()) return
         end do
