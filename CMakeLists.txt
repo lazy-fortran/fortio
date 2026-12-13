@@ -68,6 +68,10 @@ set_target_properties(fortio_netcdf_c PROPERTIES
     Fortran_MODULE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/modules"
     EXPORT_NAME netcdf_c
 )
+# CDL to NetCDF-4 for text-based example inputs, the subset of ncgen -4.
+add_executable(fortio_ncgen app/fortio_ncgen.f90)
+target_link_libraries(fortio_ncgen PRIVATE fortio)
+
 target_include_directories(fortio_netcdf_c PUBLIC
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
     "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
@@ -333,6 +337,18 @@ if(FORTIO_BUILD_TESTING)
         "${CMAKE_CURRENT_BINARY_DIR}/hdf5-deflate.h5"
         "${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/verify_hdf5_deflate.py")
 
+    find_program(FORTIO_REFERENCE_NCGEN ncgen)
+    if(FORTIO_REFERENCE_NCGEN)
+        add_test(NAME ncgen_matches_netcdf_c
+            COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/test/test_ncgen.sh"
+                $<TARGET_FILE:fortio_ncgen>
+                "${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/ncgen-example.cdl"
+                "${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/compare_netcdf.py"
+                "${CMAKE_CURRENT_BINARY_DIR}/ncgen")
+        set_tests_properties(ncgen_matches_netcdf_c PROPERTIES
+            ENVIRONMENT "NCGEN=${FORTIO_REFERENCE_NCGEN}")
+    endif()
+
     add_executable(test_netcdf_c_api capi/test_netcdf_c_api.c)
     target_link_libraries(test_netcdf_c_api PRIVATE fortio::netcdf_c)
     set_target_properties(test_netcdf_c_api PROPERTIES LINKER_LANGUAGE Fortran)
@@ -412,6 +428,7 @@ endif()
 
 if(FORTIO_INSTALL)
     install(FILES include/netcdf.h DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+    install(TARGETS fortio_ncgen RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
     install(TARGETS fortio fortio_netcdf_c EXPORT fortio-targets
         ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
         LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
