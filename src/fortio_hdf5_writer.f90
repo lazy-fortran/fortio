@@ -1386,14 +1386,14 @@ contains
         integer(int64) :: chunk_size
         integer :: i, width
 
-        chunk_size = 28_int64
+        chunk_size = 36_int64
         do i = 2, size(groups)
             if (groups(i)%parent_group == group_id) &
-                chunk_size = chunk_size + 15 + len(groups(i)%name)
+                chunk_size = chunk_size + 23 + len(groups(i)%name)
         end do
         do i = 1, size(datasets)
             if (datasets(i)%parent_group == group_id) &
-                chunk_size = chunk_size + 15 + len(datasets(i)%name)
+                chunk_size = chunk_size + 23 + len(datasets(i)%name)
         end do
         do i = 1, size(groups(group_id)%attributes)
             chunk_size = chunk_size + 4 + &
@@ -1617,12 +1617,23 @@ contains
         type(hdf5_output_dataset_t), intent(in) :: datasets(:)
         integer(int8), allocatable :: bytes(:), chunk(:), payload(:)
         integer(int64) :: chunk_size
-        integer :: i, width, flags
+        integer :: i, width, flags, links, order
 
+        ! netCDF-C opens a file for writing only if its groups track link
+        ! creation order: Link Info flag 1 with the maximum creation index,
+        ! and each link message carrying its index (flag 4).
+        links = 0
+        do i = 2, size(groups)
+            if (groups(i)%parent_group == group_id) links = links + 1
+        end do
+        do i = 1, size(datasets)
+            if (datasets(i)%parent_group == group_id) links = links + 1
+        end do
         allocate(chunk(0))
         allocate(payload(0))
         call append_u8(payload, 0)
-        call append_u8(payload, 0)
+        call append_u8(payload, 1)
+        call append_le64(payload, int(max(links - 1, 0), int64))
         call append_le64(payload, -1_int64)
         call append_le64(payload, -1_int64)
         call append_message(chunk, 2, 0, payload)
@@ -1631,12 +1642,15 @@ contains
         call append_u8(payload, 0)
         call append_u8(payload, 0)
         call append_message(chunk, 10, 1, payload)
+        order = 0
         do i = 2, size(groups)
             if (groups(i)%parent_group /= group_id) cycle
             deallocate(payload)
             allocate(payload(0))
             call append_u8(payload, 1)
-            call append_u8(payload, 0)
+            call append_u8(payload, 4)
+            call append_le64(payload, int(order, int64))
+            order = order + 1
             call append_u8(payload, len(groups(i)%name))
             call append_text(payload, groups(i)%name)
             call append_le64(payload, groups(i)%object_address)
@@ -1647,7 +1661,9 @@ contains
             deallocate(payload)
             allocate(payload(0))
             call append_u8(payload, 1)
-            call append_u8(payload, 0)
+            call append_u8(payload, 4)
+            call append_le64(payload, int(order, int64))
+            order = order + 1
             call append_u8(payload, len(datasets(i)%name))
             call append_text(payload, datasets(i)%name)
             call append_le64(payload, datasets(i)%object_address)
