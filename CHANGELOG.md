@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- Read scalar variable-length HDF5 strings.
 - Read HDF5 datasets stored in any number of chunks with a version-1 index.
 - Decompress chunked complex datasets, which were returned as stored bytes.
 - Read NetCDF-4 character variables through `nf90_get_var`.

@@ -101,7 +101,7 @@ the ITP files.
 ## Deliberately unsupported
 
 - full HDF5 or netcdf-fortran API compatibility;
-- arbitrary HDF5 compound and variable-length types;
+- arbitrary HDF5 compound types and variable-length types other than scalar strings;
 - external, soft, and virtual links;
 - arbitrary chunk indexes and plugin filters;
 - HDF5 dense attribute storage when writing: a NetCDF-4 attribute above the

@@ -21,6 +21,7 @@ module fortio_hdf5_reader
     integer, parameter :: H5_TYPE_FLOAT = 1
     integer, parameter :: H5_TYPE_STRING = 3
     integer, parameter :: H5_TYPE_COMPOUND = 6
+    integer, parameter :: H5_TYPE_VLEN = 9
     integer, parameter :: H5_LAYOUT_CONTIGUOUS = 1
     integer, parameter :: H5_LAYOUT_CHUNKED = 2
     integer, parameter :: H5_FILTER_DEFLATE = 1
@@ -53,6 +54,7 @@ module fortio_hdf5_reader
         integer :: element_size = 0
         logical :: little_endian = .true.
         logical :: integer_signed = .true.
+        logical :: vlen_string = .false.
         integer :: integer_offset = 0
         integer :: integer_precision = 0
         integer(int64) :: data_address = -1_int64
@@ -485,12 +487,16 @@ contains
 
         call find_dataset(this, path, dataset, status)
         if (.not. status%ok()) return
-        if (dataset%type_class /= H5_TYPE_STRING) then
-            call status%set(FORTIO_ETYPE, "dataset is not a fixed-width string")
+        if (dataset%type_class /= H5_TYPE_STRING .and. .not. dataset%vlen_string) then
+            call status%set(FORTIO_ETYPE, "dataset is not a string")
             return
         end if
         if (size(dataset%dimensions) /= 0) then
             call status%set(FORTIO_ESHAPE, "string dataset is not scalar")
+            return
+        end if
+        if (dataset%vlen_string) then
+            call read_vlen_string(this, dataset, value, status)
             return
         end if
         allocate(character(len=dataset%element_size) :: value)
@@ -501,6 +507,63 @@ contains
             value(i:i) = achar(byte_value(byte))
         end do
     end subroutine hdf5_read_text_scalar
+
+    subroutine read_vlen_string(this, dataset, value, status)
+        !! Follow the element (length, heap address, object index) of a scalar
+        !! variable-length string into its global heap collection.
+        class(hdf5_file_t), intent(inout) :: this
+        type(hdf5_dataset_t), intent(in) :: dataset
+        character(len=:), allocatable, intent(out) :: value
+        type(fortio_status_t), intent(inout) :: status
+        integer(int8) :: signature(4), version, byte
+        integer(int16) :: index_i16
+        integer(int32) :: length, object_index
+        integer(int64) :: address, collection_size, first, object_size
+        integer :: i
+
+        call this%reader%seek(this%base_address + dataset%data_address + 1)
+        call this%reader%read_le_i32(length, status)
+        call read_unsigned(this%reader, this%offset_size, address, status)
+        call this%reader%read_le_i32(object_index, status)
+        if (.not. status%ok()) return
+        if (length <= 0) then
+            value = ""
+            return
+        end if
+        first = this%base_address + address + 1
+        call this%reader%seek(first)
+        call this%reader%read_bytes(signature, status)
+        call this%reader%read_i8(version, status)
+        call skip_bytes(this%reader, 3_int64)
+        call read_unsigned(this%reader, this%length_size, collection_size, status)
+        if (.not. status%ok()) return
+        if (any(signature /= [int(iachar("G"), int8), int(iachar("C"), int8), &
+            int(iachar("O"), int8), int(iachar("L"), int8)]) .or. &
+            byte_value(version) /= 1) then
+            call status%set(FORTIO_EFORMAT, "invalid HDF5 global heap collection")
+            return
+        end if
+        do while (this%reader%position < first + collection_size)
+            call this%reader%read_le_i16(index_i16, status)
+            call skip_bytes(this%reader, 6_int64)
+            call read_unsigned(this%reader, this%length_size, object_size, status)
+            if (.not. status%ok()) return
+            ! Object 0 is the free space at the end of the collection.
+            if (index_i16 == 0) exit
+            if (iand(int(index_i16), 65535) == object_index) then
+                if (length > object_size) exit
+                allocate(character(len=length) :: value)
+                do i = 1, length
+                    call this%reader%read_i8(byte, status)
+                    if (.not. status%ok()) return
+                    value(i:i) = achar(byte_value(byte))
+                end do
+                return
+            end if
+            call skip_bytes(this%reader, (object_size + 7)/8*8)
+        end do
+        call status%set(FORTIO_EFORMAT, "HDF5 string is missing from its global heap")
+    end subroutine read_vlen_string
 
     !> All characters of a fixed-width string dataset of any rank and filter,
     !> elements in storage order, each element_size characters wide.
@@ -2228,6 +2291,8 @@ contains
         dataset%element_size = size_value
         dataset%little_endian = .not. btest(byte_value(class_bits(1)), 0)
         dataset%integer_signed = btest(byte_value(class_bits(1)), 3)
+        dataset%vlen_string = dataset%type_class == H5_TYPE_VLEN .and. &
+            iand(byte_value(class_bits(1)), 15) == 1
         if (dataset%type_class == H5_TYPE_INTEGER) then
             call this%reader%read_le_i16(integer_offset_i16, status)
             call this%reader%read_le_i16(integer_precision_i16, status)
@@ -2238,7 +2303,8 @@ contains
         if (dataset%type_class /= H5_TYPE_INTEGER .and. &
             dataset%type_class /= H5_TYPE_FLOAT .and. &
             dataset%type_class /= H5_TYPE_STRING .and. &
-            dataset%type_class /= H5_TYPE_COMPOUND) then
+            dataset%type_class /= H5_TYPE_COMPOUND .and. &
+            .not. dataset%vlen_string) then
             call status%set(FORTIO_ENOTSUP, "HDF5 datatype class is not supported")
         end if
     end subroutine parse_datatype_message
