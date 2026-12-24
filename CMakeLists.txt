@@ -28,6 +28,11 @@ if(FORTIO_BUILD_TESTING)
     enable_testing()
 endif()
 
+if(CMAKE_Fortran_COMPILER_ID MATCHES "NVHPC|PGI")
+    # nvfortran reads a backslash in a string as an escape unless told otherwise.
+    add_compile_options($<$<COMPILE_LANGUAGE:Fortran>:-Mbackslash>)
+endif()
+
 add_library(fortio
     src/fortio_posix_io.c
     src/fortio_posix.f90
@@ -90,6 +95,8 @@ if(CMAKE_Fortran_COMPILER_ID STREQUAL "GNU")
     target_compile_options(fortio PRIVATE $<$<COMPILE_LANGUAGE:Fortran>:-frealloc-lhs>)
     # Concurrent callers need independent automatic locals and recursive entry.
     target_compile_options(fortio PRIVATE $<$<COMPILE_LANGUAGE:Fortran>:-frecursive>)
+elseif(CMAKE_Fortran_COMPILER_ID MATCHES "NVHPC|PGI")
+    target_compile_options(fortio PRIVATE $<$<COMPILE_LANGUAGE:Fortran>:-Mrecursive>)
 endif()
 
 if(FORTIO_BUILD_BENCHMARKS)
@@ -352,6 +359,10 @@ if(FORTIO_BUILD_TESTING)
     add_executable(test_netcdf_c_api capi/test_netcdf_c_api.c)
     target_link_libraries(test_netcdf_c_api PRIVATE fortio::netcdf_c)
     set_target_properties(test_netcdf_c_api PROPERTIES LINKER_LANGUAGE Fortran)
+    if(CMAKE_Fortran_COMPILER_ID MATCHES "NVHPC|PGI")
+        # nvfortran otherwise links the main program of a Fortran executable.
+        target_link_options(test_netcdf_c_api PRIVATE -Mnomain)
+    endif()
     add_test(NAME netcdf_c_api COMMAND test_netcdf_c_api
         "${CMAKE_CURRENT_BINARY_DIR}/fortio-c-api.nc"
         "${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/verify_netcdf_c_api.py"

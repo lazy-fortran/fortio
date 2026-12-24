@@ -31,6 +31,10 @@ program fortio_ncgen
         type(token_t), allocatable :: values(:)
     end type pending_t
 
+    interface append
+        procedure append_token, append_dimension, append_variable, append_pending
+    end interface append
+
     type(token_t), allocatable :: tokens(:)
     type(dimension_t), allocatable :: dimensions(:)
     type(variable_t), allocatable :: variables(:)
@@ -105,7 +109,7 @@ contains
         dimension%group = path
         call check(nf90_def_dim(ncid, dimension%name, dimension%length, dimension%id), &
             "dimension "//dimension%name)
-        dimensions = [dimensions, dimension]
+        call append(dimensions, dimension)
         call separator()
     end subroutine parse_dimension
 
@@ -161,7 +165,7 @@ contains
         ! CDL lists dimensions slowest first, Fortran fastest first.
         call check(nf90_def_var(ncid, variable%name, variable%type_code, &
             dimids(size(dimids):1:-1), variable%id), "variable "//variable%name)
-        variables = [variables, variable]
+        call append(variables, variable)
         call separator()
     end subroutine parse_declaration
 
@@ -204,7 +208,7 @@ contains
         entry%variable = find_variable(path, word())
         call expect("=")
         call value_list(entry%values)
-        pending = [pending, entry]
+        call append(pending, entry)
     end subroutine parse_data
 
     !> Values up to and including the closing ";".
@@ -215,7 +219,7 @@ contains
         do
             if (.not. (at_kind(KIND_NUMBER) .or. at_kind(KIND_STRING))) &
                 call fail("expected a number or a string")
-            values = [values, tokens(position)]
+            call append(values, tokens(position))
             position = position + 1
             if (at(";")) exit
             call expect(",")
@@ -345,13 +349,13 @@ contains
                 if (j > len(text)) call fail_at(line, "unterminated string")
                 token%kind = KIND_STRING
                 token%line = line
-                tokens = [tokens, token]
+                call append(tokens, token)
                 i = j + 1
             case ("{", "}", "(", ")", ",", ";", "=", ":")
                 token%kind = KIND_PUNCT
                 token%text = text(i:i)
                 token%line = line
-                tokens = [tokens, token]
+                call append(tokens, token)
                 i = i + 1
             case default
                 j = i
@@ -363,7 +367,7 @@ contains
                 token%line = line
                 token%kind = KIND_WORD
                 if (scan(token%text(1:1), "0123456789+-.") > 0) token%kind = KIND_NUMBER
-                tokens = [tokens, token]
+                call append(tokens, token)
                 i = j
             end select
         end do
@@ -523,5 +527,51 @@ contains
         write (error_unit, "(a,i0,a)") "fortio_ncgen: "//input//":", line, ": "//message
         error stop 1
     end subroutine fail_at
+
+    ! nvfortran copies [list, item] shallowly when the type has allocatable
+    ! components, so lists of such types grow through these routines.
+    subroutine append_token(list, item)
+        type(token_t), allocatable, intent(inout) :: list(:)
+        type(token_t), intent(in) :: item
+        type(token_t), allocatable :: grown(:)
+
+        allocate (grown(size(list) + 1))
+        grown(:size(list)) = list
+        grown(size(grown)) = item
+        call move_alloc(grown, list)
+    end subroutine append_token
+
+    subroutine append_dimension(list, item)
+        type(dimension_t), allocatable, intent(inout) :: list(:)
+        type(dimension_t), intent(in) :: item
+        type(dimension_t), allocatable :: grown(:)
+
+        allocate (grown(size(list) + 1))
+        grown(:size(list)) = list
+        grown(size(grown)) = item
+        call move_alloc(grown, list)
+    end subroutine append_dimension
+
+    subroutine append_variable(list, item)
+        type(variable_t), allocatable, intent(inout) :: list(:)
+        type(variable_t), intent(in) :: item
+        type(variable_t), allocatable :: grown(:)
+
+        allocate (grown(size(list) + 1))
+        grown(:size(list)) = list
+        grown(size(grown)) = item
+        call move_alloc(grown, list)
+    end subroutine append_variable
+
+    subroutine append_pending(list, item)
+        type(pending_t), allocatable, intent(inout) :: list(:)
+        type(pending_t), intent(in) :: item
+        type(pending_t), allocatable :: grown(:)
+
+        allocate (grown(size(list) + 1))
+        grown(:size(list)) = list
+        grown(size(grown)) = item
+        call move_alloc(grown, list)
+    end subroutine append_pending
 
 end program fortio_ncgen

@@ -33,6 +33,8 @@ def fill(f, libver):
                      dtype=f["committed"])
     f.create_dataset("types/enum", data=np.array([0, 1, 1, 0], "i1"),
                      dtype=h5py.enum_dtype({"OFF": 0, "ON": 1}, basetype="i1"))
+    f.create_dataset("types/enum_u16", data=np.array([7, 60000], ">u2"),
+                     dtype=h5py.enum_dtype({"LOW": 7, "HIGH": 60000}, basetype=">u2"))
     f.create_dataset("empty", data=h5py.Empty("f8"))
     # chunked: partial edge chunks, filters, every chunk index
     data = rng.standard_normal((37, 23))

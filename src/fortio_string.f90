@@ -8,7 +8,7 @@ module fortio_string
     implicit none
     private
 
-    public :: string_t, string, join, len, assignment(=)
+    public :: string_t, string, append, join, len, assignment(=)
     public :: operator(//), operator(==), operator(/=)
     public :: operator(<), operator(<=), operator(>), operator(>=)
 
@@ -470,7 +470,7 @@ contains
             else
                 last = last + first - 2
             end if
-            parts = [parts, string_from_char(text(first:last))]
+            call append(parts, string_from_char(text(first:last)))
             pos = last + 1
         end do
     end function string_split
@@ -528,6 +528,19 @@ contains
         if (iotype == "" .and. size(v_list) < 0) return
         write (unit, "(a)", iostat=iostat, iomsg=iomsg) chars(self)
     end subroutine string_write_formatted
+
+    !> Append `item` to `list`. nvfortran copies [list, item] shallowly when the type
+    !> has allocatable components.
+    pure subroutine append(list, item)
+        type(string_t), allocatable, intent(inout) :: list(:)
+        type(string_t), intent(in) :: item
+        type(string_t), allocatable :: grown(:)
+
+        allocate (grown(size(list) + 1))
+        grown(:size(list)) = list
+        grown(size(grown)) = item
+        call move_alloc(grown, list)
+    end subroutine append
 
     !> Join `parts` with `sep` between consecutive elements.
     pure function join(parts, sep) result(s)

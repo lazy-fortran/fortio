@@ -1941,7 +1941,7 @@ contains
                 do j = 1, size(group_attributes)
                     group_attributes(j)%name = name//"/"//group_attributes(j)%name
                 end do
-                file%global_attributes = [file%global_attributes, group_attributes]
+                call append_attributes(file%global_attributes, group_attributes)
                 call load_netcdf4_group(file, name, status)
                 if (.not. status%ok()) return
                 cycle
@@ -2070,6 +2070,18 @@ contains
             call move_alloc(temporary, destination)
         end do
     end subroutine convert_netcdf4_attributes
+
+    !> nvfortran copies [list, items] shallowly for a type with allocatable components.
+    subroutine append_attributes(list, items)
+        type(classic_attribute_t), allocatable, intent(inout) :: list(:)
+        type(classic_attribute_t), intent(in) :: items(:)
+        type(classic_attribute_t), allocatable :: grown(:)
+
+        allocate(grown(size(list) + size(items)))
+        grown(:size(list)) = list
+        grown(size(list) + 1:) = items
+        call move_alloc(grown, list)
+    end subroutine append_attributes
 
     logical function is_internal_netcdf4_attribute(name)
         character(len=*), intent(in) :: name
