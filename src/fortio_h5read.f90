@@ -14,7 +14,8 @@ module fortio_h5read
     use, intrinsic :: iso_fortran_env, only: int8, int16, int32, int64, real32, real64
     use fortio_status, only: fortio_status_t, FORTIO_EFORMAT, FORTIO_EIO, FORTIO_ENOTFOUND, &
         FORTIO_ENOTSUP, FORTIO_ETYPE, FORTIO_ESTATE
-    use fortio_string, only: string_t, string, assignment(=), operator(//), operator(==), len
+    use fortio_string, only: string_t, string, append, assignment(=), operator(//), &
+        operator(==), len
     use fortio_posix, only: posix_open_read, posix_close, mapped_open, mapped_close, mapped_view
     use fortio_compression, only: decompress_zlib
     use fortio_deflate, only: unshuffle_bytes
@@ -28,7 +29,9 @@ module fortio_h5read
 
     integer(int64), parameter :: UNDEFINED = -1_int64
 
-    type, public :: h5_type_t
+    !> Element type without its members. The members and the base of a datatype
+    !> carry only this part, because nvfortran rejects recursive allocatable types.
+    type, public :: h5_element_type_t
         integer :: class = -1
         integer :: size = 0
         logical :: little_endian = .true.
@@ -37,11 +40,14 @@ module fortio_h5read
         integer :: padding = 0
         !> True for a variable-length string (class H5_VLEN).
         logical :: vlen_string = .false.
+    end type h5_element_type_t
+
+    type, extends(h5_element_type_t), public :: h5_type_t
         type(string_t), allocatable :: member_names(:)
         integer, allocatable :: member_offsets(:)
-        type(h5_type_t), allocatable :: members(:)
+        type(h5_element_type_t), allocatable :: members(:)
         !> Base type of vlen, array and enum types.
-        type(h5_type_t), allocatable :: base(:)
+        type(h5_element_type_t), allocatable :: base(:)
         integer(int64), allocatable :: array_dims(:)
     contains
         procedure :: is_complex => type_is_complex
@@ -280,8 +286,9 @@ contains
         integer(int8), pointer, contiguous :: flat(:)
         integer(int64) :: sb, a
         integer :: version
-        integer(int8), parameter :: magic(8) = int([137, 72, 68, 70, 13, 10, 26, 10] &
-            - merge(256, 0, [137, 72, 68, 70, 13, 10, 26, 10] > 127), int8)
+        ! The first byte is 137 as an unsigned number.
+        integer(int8), parameter :: magic(8) = &
+            [-119_int8, 72_int8, 68_int8, 70_int8, 13_int8, 10_int8, 26_int8, 10_int8]
         integer :: i
         logical :: found
 
@@ -598,7 +605,7 @@ contains
             type(string_t), intent(in) :: name
             integer(int64), intent(in) :: target_address
 
-            names = [names, name]
+            call append(names, name)
             targets = [targets, target_address]
         end subroutine push
 
@@ -715,7 +722,7 @@ contains
         class(h5_reader_t), intent(inout) :: this
         integer(int64), intent(in) :: a
         integer(int64), intent(out), optional :: used
-        type(h5_type_t) :: t
+        type(h5_type_t) :: t, child
         integer :: bits, version, n, i, ndims, width, nlen
         integer(int64) :: p, start, sub
         character(len=:), allocatable :: name
@@ -761,7 +768,8 @@ contains
                     p = p + 4
                     if (version == 1) p = p + 28
                 end if
-                t%members(i) = this%parse_type(p, sub)
+                child = this%parse_type(p, sub)
+                t%members(i) = child%h5_element_type_t
                 p = p + sub
             end do
         case (H5_REFERENCE)
@@ -769,7 +777,11 @@ contains
         case (H5_ENUM)
             n = iand(bits, 65535)
             allocate (t%base(1))
-            t%base(1) = this%parse_type(p, sub)
+            child = this%parse_type(p, sub)
+            t%base(1) = child%h5_element_type_t
+            ! The values are stored as the integer base type.
+            t%little_endian = child%little_endian
+            t%signed = child%signed
             p = p + sub
             do i = 1, n
                 nlen = len(name_at(p)) + 1
@@ -784,7 +796,8 @@ contains
             t%vlen_string = iand(bits, 15) == 1
             t%padding = iand(shiftr(bits, 4), 15)
             allocate (t%base(1))
-            t%base(1) = this%parse_type(p, sub)
+            child = this%parse_type(p, sub)
+            t%base(1) = child%h5_element_type_t
             p = p + sub
         case (H5_ARRAY)
             ndims = int(this%u(p, 1))
@@ -800,7 +813,8 @@ contains
             end do
             if (version < 3) p = p + 4 * ndims
             allocate (t%base(1))
-            t%base(1) = this%parse_type(p, sub)
+            child = this%parse_type(p, sub)
+            t%base(1) = child%h5_element_type_t
             p = p + sub
         case default
             call this%fail("unknown HDF5 datatype class")
@@ -1253,8 +1267,11 @@ contains
             do jj = 1, rank
                 if (d%maxdims(jj) == UNDEFINED) unlim = jj
             end do
-            order = [unlim, pack([(jj, jj=1, rank)], [(jj /= unlim, jj=1, rank)])]
-            counts = grid(order)
+            allocate (order(rank), counts(rank))
+            order(1) = unlim
+            order(2:unlim) = [(jj, jj=1, unlim - 1)]
+            order(unlim + 1:) = [(jj, jj=unlim + 1, rank)]
+            counts(:) = grid(order)
             counts(1) = huge(1_int64)
             nsblks = 1 + (max_bits - log2_floor(int(dblk_min, int64)))
             iblock_nsblks = 2 * log2_floor(int(sblk_min_ptrs, int64))
@@ -1339,9 +1356,11 @@ contains
         subroutine bt2_chunk(r, size_len)
             integer(int64), intent(in) :: r
             integer, intent(in) :: size_len
-            integer(int64) :: offset(rank), address, nbytes, q
+            integer(int64), allocatable :: offset(:)
+            integer(int64) :: address, nbytes, q
             integer :: mask, j
 
+            allocate (offset(rank))
             address = this%u(r, this%offset_size)
             q = r + this%offset_size
             nbytes = chunk_bytes
@@ -1805,7 +1824,7 @@ contains
         obj = this%parse_object(address)
         found = this%object_messages(obj, 12)
         do i = 1, size(found)
-            attrs = [attrs, this%parse_attribute(found(i)%address)]
+            call append_attribute(attrs, this%parse_attribute(found(i)%address))
         end do
         found = this%object_messages(obj, 21)
         if (size(found) == 0) return
@@ -1819,9 +1838,21 @@ contains
             ! type-8 records start with the heap ID of the attribute message
             call this%fheap_object(heap, records(i), oa, ol)
             if (this%bad) return
-            attrs = [attrs, this%parse_attribute(oa)]
+            call append_attribute(attrs, this%parse_attribute(oa))
         end do
     end function attributes
+
+    !> See `append` in fortio_string.
+    subroutine append_attribute(list, item)
+        type(attribute_t), allocatable, intent(inout) :: list(:)
+        type(attribute_t), intent(in) :: item
+        type(attribute_t), allocatable :: grown(:)
+
+        allocate (grown(size(list) + 1))
+        grown(:size(list)) = list
+        grown(size(grown)) = item
+        call move_alloc(grown, list)
+    end subroutine append_attribute
 
     ! ------------------------------------------------------------------ public queries
 
@@ -2217,7 +2248,7 @@ contains
 
     subroutine decode_real64(raw, t, values, status)
         integer(int8), intent(in), target, contiguous :: raw(:)
-        type(h5_type_t), intent(in) :: t
+        class(h5_element_type_t), intent(in) :: t
         real(real64), allocatable, intent(out) :: values(:)
         type(fortio_status_t), intent(inout) :: status
         integer(int64) :: n, i
@@ -2263,9 +2294,9 @@ contains
         end select
     end subroutine decode_real64
 
-    recursive subroutine decode_int64(raw, t, values, status)
+    subroutine decode_int64(raw, t, values, status)
         integer(int8), intent(in), target, contiguous :: raw(:)
-        type(h5_type_t), intent(in) :: t
+        class(h5_element_type_t), intent(in) :: t
         integer(int64), allocatable, intent(out) :: values(:)
         type(fortio_status_t), intent(inout) :: status
         integer(int64) :: n, i
@@ -2274,11 +2305,7 @@ contains
         logical :: signed, little
 
         call status%clear()
-        if (t%class == H5_ENUM) then
-            call decode_int64(raw, t%base(1), values, status)
-            return
-        end if
-        if (t%class /= H5_INTEGER) then
+        if (t%class /= H5_INTEGER .and. t%class /= H5_ENUM) then
             call status%set(FORTIO_ETYPE, "data are not integers")
             allocate (values(0))
             return

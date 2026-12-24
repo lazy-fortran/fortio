@@ -12,6 +12,8 @@ program test_h5write
     integer :: n, exit_code, i
     real(real64) :: grid(6), field(3 * 6)
     type(string_t), allocatable :: labels(:)
+    integer(int32), allocatable :: many(:)
+    real(real64), allocatable :: values(:)
 
     call get_command_argument(1, buffer, n)
     path = "build/fortio-h5write.nc"
@@ -77,11 +79,20 @@ program test_h5write
     call check()
     ! larger than one netCDF-C chunk: chunked with a fixed-array index
     call h5%set_deflate(1, shuffle=.true.)
-    call h5%write("/core_profiles/0/chunked", [(real(mod(i, 1009), real64) / 7, i=1, 3 * 700 * 700)], &
-        st, dims=[3_int64, 700_int64, 700_int64])
+    ! Large values go through the heap: nvfortran builds array constructors on the stack.
+    allocate (values(3 * 700 * 700))
+    do i = 1, size(values)
+        values(i) = real(mod(i, 1009), real64) / 7
+    end do
+    call h5%write("/core_profiles/0/chunked", values, st, &
+        dims=[3_int64, 700_int64, 700_int64])
     call check()
     call h5%set_deflate(1)
-    call h5%write("/core_profiles/0/chunked_int", [(int(mod(i, 65537), int32), i=1, 5000000)], st)
+    allocate (many(5000000))
+    do i = 1, size(many)
+        many(i) = mod(i, 65537)
+    end do
+    call h5%write("/core_profiles/0/chunked_int", many, st)
     call check()
     call h5%set_deflate(0)
     call h5%write("/core_profiles/0/al_complex", [(1.0_real64, 2.0_real64), (3.0_real64, -4.0_real64)], st, &
@@ -111,7 +122,10 @@ program test_h5write
     call h5%set_deflate(1, shuffle=.true.)
     call h5%write("/ext_2d", field, st, dims=[3_int64, 6_int64])
     call check()
-    call h5%write("/ext_chunks", [(int(mod(i, 7), int32), i=1, 5000000)], st)
+    do i = 1, size(many)
+        many(i) = mod(i, 7)
+    end do
+    call h5%write("/ext_chunks", many, st)
     call check()
     call h5%close(st)
     call check()
