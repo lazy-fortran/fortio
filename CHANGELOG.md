@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+- Read HDF5 datasets stored in any number of chunks with a version-1 index.
+- Decompress chunked complex datasets, which were returned as stored bytes.
 - Read NetCDF-4 character variables through `nf90_get_var`.
 - Write object headers whose messages exceed 65535 bytes in total with the
   wider chunk-size field, and read message sizes and counts of 32768 and

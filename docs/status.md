@@ -17,7 +17,7 @@ downstream test suites on Windows. ThreadSanitizer checks the concurrent
 OpenMP cases on Linux.
 
 These tests cover the [documented subset](compatibility.html), not every
-NetCDF or HDF5 feature. General multi-chunk HDF5 indexes, arbitrary compound
+NetCDF or HDF5 feature. Chunk indexes other than version 1, arbitrary compound
 and variable-length types, MPI-I/O and parallel HDF5 remain unsupported.
 Format support outside that boundary is not implied by a successful file open.
 The [performance comparisons](performance.html) apply to their specified

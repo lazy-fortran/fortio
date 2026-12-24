@@ -1,8 +1,10 @@
 program test_hdf5_filtered_read
     use, intrinsic :: iso_fortran_env, only: int32, real64
     use fortio, only: fortio_file_t, fortio_status_t, FORTIO_ENOTSUP
+    use fortio_hdf5_reader, only: hdf5_file_t
     implicit none
     type(fortio_file_t) :: file
+    type(hdf5_file_t) :: reader
     type(fortio_status_t) :: status
     character(len=1024) :: prefix, generator, path
     character(len=8), parameter :: versions(2) = ['earliest', 'latest  ']
@@ -54,8 +56,14 @@ program test_hdf5_filtered_read
             if (any(matrix /= reshape([(real(i, real64), i=1, 512)], [32, 16]))) &
                 error stop 'filtered matrix values'
             call file%read('multichunk', integers, status)
-            if (status%code /= FORTIO_ENOTSUP) &
-                error stop 'unsupported chunk index must report ENOTSUP'
+            if (version == 2) then
+                if (status%code /= FORTIO_ENOTSUP) &
+                    error stop 'unsupported chunk index must report ENOTSUP'
+            else
+                if (.not. status%ok()) error stop status%message
+                if (any(integers /= [(i, i=0, 63)])) error stop 'multichunk values'
+                call check_chunk_assembly()
+            end if
             call file%read('fletcher', vector, status)
             if (status%code /= FORTIO_ENOTSUP) then
                 print *, 'fletcher status', status%code, 'values', vector
@@ -81,4 +89,45 @@ program test_hdf5_filtered_read
             if (.not. status%ok()) error stop status%message
         end do
     end do
+
+contains
+
+    subroutine check_chunk_assembly()
+        character(len=18), parameter :: cubes(3) = [character(len=18) :: &
+            'chunked_cube', 'chunked_plain', 'chunked_big_endian']
+        real(real64), allocatable :: cube(:, :, :), flat(:)
+        complex(real64), allocatable :: complex_values(:)
+        integer :: k
+
+        do k = 1, 3
+            call file%read(trim(cubes(k)), cube, status)
+            if (.not. status%ok()) error stop status%message
+            if (any(shape(cube) /= [9, 5, 7])) error stop 'chunked cube shape'
+            if (any(cube /= reshape([(real(i, real64), i=0, 314)], [9, 5, 7]))) &
+                error stop 'chunked cube values'
+        end do
+        call file%read('larger_chunk', flat, status)
+        if (.not. status%ok()) error stop status%message
+        if (size(flat) /= 8) error stop 'larger chunk shape'
+        if (any(flat /= expected)) error stop 'larger chunk values'
+        call file%read('skipped_chunk', flat, status)
+        if (.not. status%ok()) error stop status%message
+        if (any(flat /= [(real(i, real64), i=0, 5)])) error stop 'skipped chunk values'
+        call reader%open(trim(path), status)
+        if (.not. status%ok()) error stop status%message
+        call reader%read_numeric_r64_flat('many_chunks', flat, status)
+        if (.not. status%ok()) error stop status%message
+        if (size(flat) /= 1000) error stop 'many chunks shape'
+        if (any(flat /= [(real(i, real64), i=-500, 499)])) error stop 'many chunks values'
+        call reader%read_c64_1('complex_chunks', complex_values, status)
+        if (.not. status%ok()) error stop status%message
+        if (size(complex_values) /= 10) error stop 'complex chunks shape'
+        if (any(complex_values /= [(cmplx(i, -2*i, real64), i=0, 9)])) &
+            error stop 'complex chunks values'
+        call reader%close(status)
+        call file%read('sparse_chunks', flat, status)
+        if (status%code /= FORTIO_ENOTSUP) error stop 'unwritten chunks must report ENOTSUP'
+        call file%read('no_chunks', flat, status)
+        if (status%code /= FORTIO_ENOTSUP) error stop 'missing chunks must report ENOTSUP'
+    end subroutine check_chunk_assembly
 end program test_hdf5_filtered_read

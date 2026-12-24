@@ -19,6 +19,7 @@ an error; they must not silently degrade the file.
 | HDF5 superblock 0 input | yes | no | Legacy object headers and symbol-table groups |
 | Legacy one-element integer scalars | yes | no | Rank-1 length-one datasets read as scalars |
 | HDF5 single-chunk datasets | yes | yes | Shuffle and Deflate supported |
+| HDF5 multi-chunk datasets | yes | no | Version-1 index, the default of the HDF5 library, with all chunks written |
 | General HDF5 chunk indexes | yes | no | Read through `fortio_h5read` |
 | CDF-5 | no | no | No downstream requirement |
 

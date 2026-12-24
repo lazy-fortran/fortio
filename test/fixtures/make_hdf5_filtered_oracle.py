@@ -45,6 +45,47 @@ for version in ("earliest", "latest"):
                 "multichunk", data=np.arange(64, dtype=np.int32),
                 chunks=(8,), compression="gzip",
             )
+            if version == "earliest":
+                # Partial edge chunks, more chunks than one index node holds, big-
+                # endian and unfiltered data, and a chunk with a skipped filter.
+                cube = np.arange(7 * 5 * 9, dtype=np.float64).reshape(7, 5, 9)
+                handle.create_dataset(
+                    "chunked_cube", data=cube, chunks=(3, 2, 4),
+                    compression="gzip", shuffle=shuffle,
+                )
+                handle.create_dataset("chunked_plain", data=cube, chunks=(3, 2, 4))
+                handle.create_dataset(
+                    "chunked_big_endian", data=cube.astype(">f8"), chunks=(3, 2, 4),
+                    compression="gzip", shuffle=shuffle,
+                )
+                handle.create_dataset(
+                    "many_chunks", data=np.arange(1000, dtype=np.int64) - 500,
+                    chunks=(3,), compression="gzip", shuffle=shuffle,
+                )
+                handle.create_dataset(
+                    "complex_chunks", data=np.arange(10) * (1.0 - 2.0j), chunks=(4,),
+                    compression="gzip", shuffle=shuffle,
+                )
+                handle.create_dataset(
+                    "larger_chunk", data=values, chunks=(16,), maxshape=(None,),
+                    compression="gzip", shuffle=shuffle,
+                )
+                handle.create_dataset(
+                    "skipped_chunk", data=np.arange(6, dtype=np.float64), chunks=(3,),
+                    compression="gzip",
+                )
+                handle["skipped_chunk"].id.write_direct_chunk(
+                    (3,), np.array([3.0, 4.0, 5.0]).tobytes(), filter_mask=0x1,
+                )
+                sparse = handle.create_dataset(
+                    "sparse_chunks", shape=(9,), chunks=(3,), dtype=np.float64,
+                    fillvalue=7.0,
+                )
+                sparse[:3] = 1.0
+                handle.create_dataset(
+                    "no_chunks", shape=(9,), chunks=(3,), dtype=np.float64,
+                    fillvalue=7.0,
+                )
             handle.create_dataset(
                 "fletcher", data=values, chunks=(8,), fletcher32=True,
             )
