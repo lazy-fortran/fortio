@@ -64,6 +64,7 @@ program test_hdf5_filtered_read
                 if (any(integers /= [(i, i=0, 63)])) error stop 'multichunk values'
                 call check_chunk_assembly()
             end if
+            call check_strings()
             call file%read('fletcher', vector, status)
             if (status%code /= FORTIO_ENOTSUP) then
                 print *, 'fletcher status', status%code, 'values', vector
@@ -91,6 +92,28 @@ program test_hdf5_filtered_read
     end do
 
 contains
+
+    subroutine check_strings()
+        character(len=:), allocatable :: text
+
+        call reader%open(trim(path), status)
+        if (.not. status%ok()) error stop status%message
+        call reader%read_text_scalar('text_short', text, status)
+        if (.not. status%ok()) error stop status%message
+        if (len(text) /= 1 .or. text /= 'a') error stop 'short string'
+        call reader%read_text_scalar('text_empty', text, status)
+        if (.not. status%ok()) error stop status%message
+        if (len(text) /= 0) error stop 'empty string'
+        call reader%read_text_scalar('text_long', text, status)
+        if (.not. status%ok()) error stop status%message
+        if (len(text) /= 1280) error stop 'long string length'
+        if (text /= repeat('desc.profiles.PowerSeriesProfile', 40)) &
+            error stop 'long string'
+        call reader%read_text_scalar('text_fixed', text, status)
+        if (.not. status%ok()) error stop status%message
+        if (text /= 'fixed') error stop 'fixed-width string'
+        call reader%close(status)
+    end subroutine check_strings
 
     subroutine check_chunk_assembly()
         character(len=18), parameter :: cubes(3) = [character(len=18) :: &

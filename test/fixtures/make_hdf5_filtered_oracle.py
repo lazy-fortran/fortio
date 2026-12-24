@@ -86,6 +86,10 @@ for version in ("earliest", "latest"):
                     "no_chunks", shape=(9,), chunks=(3,), dtype=np.float64,
                     fillvalue=7.0,
                 )
+            for name, text in (("text_short", "a"), ("text_empty", ""),
+                               ("text_long", "desc.profiles.PowerSeriesProfile" * 40)):
+                handle.create_dataset(name, data=text, dtype=h5py.string_dtype())
+            handle.create_dataset("text_fixed", data=np.bytes_("fixed"))
             handle.create_dataset(
                 "fletcher", data=values, chunks=(8,), fletcher32=True,
             )

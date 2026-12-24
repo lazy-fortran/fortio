@@ -18,7 +18,7 @@ OpenMP cases on Linux.
 
 These tests cover the [documented subset](compatibility.html), not every
 NetCDF or HDF5 feature. Chunk indexes other than version 1, arbitrary compound
-and variable-length types, MPI-I/O and parallel HDF5 remain unsupported.
+types, variable-length types other than scalar strings, MPI-I/O and parallel HDF5 remain unsupported.
 Format support outside that boundary is not implied by a successful file open.
 The [performance comparisons](performance.html) apply to their specified
 workloads; they do not establish a speed advantage for every file or machine.
