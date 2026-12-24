@@ -1816,9 +1816,17 @@ contains
     function make_attribute_payload(attribute) result(payload)
         type(hdf5_output_attribute_t), intent(in) :: attribute
         integer(int8), allocatable :: payload(:)
-        integer :: i, text_size
+        integer :: i, text_size, extent
 
         allocate(payload(0))
+        ! Only the values of the attribute's own type are allocated. -1 marks a scalar.
+        extent = -1
+        select case (attribute%type_code)
+        case (TYPE_I32)
+            extent = size(attribute%values_i32)
+        case (TYPE_R64)
+            if (size(attribute%values_r64) /= 1) extent = size(attribute%values_r64)
+        end select
         call append_u8(payload, 3)
         call append_u8(payload, 0)
         call append_le16(payload, len(attribute%name) + 1)
@@ -1831,7 +1839,7 @@ contains
             call append_le16(payload, 12)
         case (TYPE_R64)
             call append_le16(payload, 20)
-            call append_le16(payload, merge(4, 12, size(attribute%values_r64) == 1))
+            call append_le16(payload, merge(4, 12, extent < 0))
         end select
         call append_u8(payload, 0)
         call append_text(payload, attribute%name)
@@ -1853,12 +1861,9 @@ contains
                 int(z'0b', int8), 0_int8, int(z'34', int8), -1_int8, 3_int8, &
                 0_int8, 0_int8])
         end select
-        if (attribute%type_code == TYPE_I32) then
+        if (extent >= 0) then
             call append_values(payload, [2_int8, 1_int8, 0_int8, 1_int8])
-            call append_le64(payload, int(size(attribute%values_i32), int64))
-        else if (attribute%type_code == TYPE_R64 .and. size(attribute%values_r64) /= 1) then
-            call append_values(payload, [2_int8, 1_int8, 0_int8, 1_int8])
-            call append_le64(payload, int(size(attribute%values_r64), int64))
+            call append_le64(payload, int(extent, int64))
         else
             call append_values(payload, [2_int8, 0_int8, 0_int8, 0_int8])
         end if
