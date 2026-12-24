@@ -40,6 +40,13 @@ module fortio_hdf5_reader
         character(len=:), allocatable :: value_text
     end type hdf5_attribute_t
 
+    type :: hdf5_chunk_t
+        integer(int64) :: address = 0_int64
+        integer(int64) :: stored_size = 0_int64
+        integer :: filter_mask = 0
+        integer(int64), allocatable :: offset(:)
+    end type hdf5_chunk_t
+
     type :: hdf5_dataset_t
         integer(int64), allocatable :: dimensions(:)
         integer :: type_class = -1
@@ -55,6 +62,10 @@ module fortio_hdf5_reader
         integer :: deflate_index = -1
         integer(int32), allocatable :: filter_ids(:)
         logical :: chunked = .false.
+        !! Chunk extents and entries of an index with other than one chunk that
+        !! covers the dataset exactly. The first dimension varies slowest.
+        integer(int64), allocatable :: chunk_shape(:)
+        type(hdf5_chunk_t), allocatable :: chunks(:)
         type(hdf5_attribute_t), allocatable :: attributes(:)
     end type hdf5_dataset_t
 
@@ -850,11 +861,11 @@ contains
         integer :: i
 
         native_little_endian = host_is_little_endian()
-        call reject_applied_filters(dataset, status)
+        call reject_applied_filters(dataset, dataset%filter_mask, status)
         if (.not. status%ok()) return
         apply_deflate = filter_is_applied(dataset%deflate_index, dataset%filter_mask)
         apply_shuffle = filter_is_applied(dataset%shuffle_index, dataset%filter_mask)
-        if (dataset%element_size == 8) then
+        if (dataset%element_size == 8 .and. .not. allocated(dataset%chunks)) then
             if (dataset%little_endian .eqv. native_little_endian) then
                 if (apply_deflate) then
                     if (apply_shuffle) then
@@ -939,33 +950,111 @@ contains
         type(hdf5_dataset_t), intent(in) :: dataset
         integer(int8), allocatable, intent(out) :: bytes(:)
         type(fortio_status_t), intent(inout) :: status
-        integer(int8), allocatable :: stored(:), inflated(:)
         integer(int64) :: expected_size
-        logical :: apply_deflate, apply_shuffle
 
         call status%clear()
-        call reject_applied_filters(dataset, status)
-        if (.not. status%ok()) return
-        allocate(stored(dataset%data_size))
-        call this%reader%seek(this%base_address + dataset%data_address + 1)
-        call this%reader%read_bytes(stored, status)
-        if (.not. status%ok()) return
-        apply_deflate = filter_is_applied(dataset%deflate_index, dataset%filter_mask)
-        apply_shuffle = filter_is_applied(dataset%shuffle_index, dataset%filter_mask)
+        if (allocated(dataset%chunks)) then
+            call assemble_chunks(this, dataset, bytes, status)
+            return
+        end if
         expected_size = product(dataset%dimensions)*dataset%element_size
         if (size(dataset%dimensions) == 0) expected_size = dataset%element_size
-        if (apply_deflate) then
+        call read_extent(this, dataset, dataset%data_address, dataset%data_size, &
+            dataset%filter_mask, expected_size, bytes, status)
+    end subroutine read_dataset_bytes
+
+    subroutine read_extent(this, dataset, address, stored_size, filter_mask, &
+            expected_size, bytes, status)
+        !! Read one contiguous extent and undo its filters.
+        class(hdf5_file_t), intent(inout) :: this
+        type(hdf5_dataset_t), intent(in) :: dataset
+        integer(int64), intent(in) :: address, stored_size, expected_size
+        integer, intent(in) :: filter_mask
+        integer(int8), allocatable, intent(out) :: bytes(:)
+        type(fortio_status_t), intent(inout) :: status
+        integer(int8), allocatable :: stored(:), inflated(:)
+
+        call reject_applied_filters(dataset, filter_mask, status)
+        if (.not. status%ok()) return
+        allocate(stored(stored_size))
+        call this%reader%seek(this%base_address + address + 1)
+        call this%reader%read_bytes(stored, status)
+        if (.not. status%ok()) return
+        if (filter_is_applied(dataset%deflate_index, filter_mask)) then
             call deflate_uncompress(stored, expected_size, inflated, status)
             if (.not. status%ok()) return
         else
             inflated = stored
         end if
-        if (apply_shuffle) then
+        if (filter_is_applied(dataset%shuffle_index, filter_mask)) then
             call unshuffle_bytes(inflated, dataset%element_size, bytes)
         else
             bytes = inflated
         end if
-    end subroutine read_dataset_bytes
+    end subroutine read_extent
+
+    subroutine assemble_chunks(this, dataset, bytes, status)
+        class(hdf5_file_t), intent(inout) :: this
+        type(hdf5_dataset_t), intent(in) :: dataset
+        integer(int8), allocatable, intent(out) :: bytes(:)
+        type(fortio_status_t), intent(inout) :: status
+        integer(int8), allocatable :: chunk(:)
+        integer(int64), dimension(size(dataset%dimensions)) :: position, extent
+        integer(int64) :: chunk_bytes, row, from, to
+        integer :: i, d, rank
+
+        rank = size(dataset%dimensions)
+        if (size(dataset%chunk_shape) /= rank) then
+            call status%set(FORTIO_EFORMAT, "HDF5 chunk rank differs from the dataset")
+            return
+        end if
+        ! Chunks that were never written hold the fill value.
+        if (size(dataset%chunks, kind=int64) /= &
+            product((dataset%dimensions + dataset%chunk_shape - 1)/ &
+            dataset%chunk_shape)) then
+            call status%set(FORTIO_ENOTSUP, &
+                "HDF5 datasets with unwritten chunks are not supported")
+            return
+        end if
+        chunk_bytes = product(dataset%chunk_shape)*dataset%element_size
+        allocate(bytes(product(dataset%dimensions)*dataset%element_size))
+        do i = 1, size(dataset%chunks)
+            associate (entry => dataset%chunks(i))
+                extent = min(dataset%chunk_shape, dataset%dimensions - entry%offset)
+                if (any(entry%offset < 0) .or. any(extent < 1)) then
+                    call status%set(FORTIO_EFORMAT, "HDF5 chunk outside the dataset")
+                    return
+                end if
+                call read_extent(this, dataset, entry%address, entry%stored_size, &
+                    entry%filter_mask, chunk_bytes, chunk, status)
+                if (.not. status%ok()) return
+                if (size(chunk, kind=int64) /= chunk_bytes) then
+                    call status%set(FORTIO_EFORMAT, "HDF5 chunk has a wrong size")
+                    return
+                end if
+                ! Copy the runs along the last, fastest dimension.
+                row = extent(rank)*dataset%element_size
+                position = 0
+                runs: do
+                    from = 0
+                    to = 0
+                    do d = 1, rank
+                        from = from*dataset%chunk_shape(d) + position(d)
+                        to = to*dataset%dimensions(d) + entry%offset(d) + position(d)
+                    end do
+                    from = from*dataset%element_size
+                    to = to*dataset%element_size
+                    bytes(to + 1:to + row) = chunk(from + 1:from + row)
+                    do d = rank - 1, 1, -1
+                        position(d) = position(d) + 1
+                        if (position(d) < extent(d)) cycle runs
+                        position(d) = 0
+                    end do
+                    exit runs
+                end do runs
+            end associate
+        end do
+    end subroutine assemble_chunks
 
     logical function filter_is_applied(index, mask)
         integer, intent(in) :: index, mask
@@ -1069,8 +1158,7 @@ contains
         complex(real64), allocatable, intent(out) :: values(:)
         type(fortio_status_t), intent(inout) :: status
         type(hdf5_dataset_t) :: dataset
-        real(real64) :: real_part, imaginary_part
-        integer(int64) :: count
+        integer(int8), allocatable :: bytes(:)
         integer :: i
 
         call find_dataset(this, path, dataset, status)
@@ -1079,17 +1167,12 @@ contains
             call status%set(FORTIO_ETYPE, "dataset is not a double complex compound")
             return
         end if
-        count = product(dataset%dimensions)
-        call reject_applied_filters(dataset, status)
+        call read_dataset_bytes(this, dataset, bytes, status)
         if (.not. status%ok()) return
-        allocate(values(count))
-        call this%reader%seek(this%base_address + dataset%data_address + 1)
+        allocate(values(size(bytes)/16))
         do i = 1, size(values)
-            call this%reader%read_le_r64(real_part, status)
-            if (.not. status%ok()) return
-            call this%reader%read_le_r64(imaginary_part, status)
-            if (.not. status%ok()) return
-            values(i) = cmplx(real_part, imaginary_part, real64)
+            values(i) = cmplx(decode_r64(bytes(16*i - 15:16*i - 8), .true.), &
+                decode_r64(bytes(16*i - 7:16*i), .true.), real64)
         end do
     end subroutine read_c64_flat
 
@@ -1136,6 +1219,7 @@ contains
         end do
         call parse_dataset_header(this, address, dataset, status)
         if (status%ok()) then
+            call reduce_single_chunk(dataset)
             this%cached_dataset_path = trim(adjustl(path))
             do while (len(this%cached_dataset_path) > 0)
                 if (this%cached_dataset_path(1:1) /= "/") exit
@@ -2185,12 +2269,26 @@ contains
             call this%reader%read_i8(rank_byte, status)
             call read_unsigned(this%reader, this%offset_size, ignored, status)
             if (.not. status%ok()) return
+            ! The last entry of the chunk shape is the element size.
             rank = byte_value(rank_byte)
+            if (rank < 1) then
+                call status%set(FORTIO_EFORMAT, "invalid HDF5 chunk rank")
+                return
+            end if
+            allocate(dataset%chunk_shape(rank - 1))
             do i = 1, rank
                 call this%reader%read_le_i32(mask, status)
                 if (.not. status%ok()) return
+                if (i < rank) dataset%chunk_shape(i) = int(mask, int64)
             end do
-            call parse_v1_chunk_btree(this, ignored, rank, dataset, status)
+            if (any(dataset%chunk_shape < 1)) then
+                call status%set(FORTIO_EFORMAT, "invalid HDF5 chunk shape")
+                return
+            end if
+            allocate(dataset%chunks(0))
+            ! The index address is all ones until a chunk is written.
+            if (ignored /= ishft(-1_int64, 8*(this%offset_size - 8))) &
+                call parse_v1_chunk_btree(this, ignored, rank, -1, dataset, status)
             return
         end if
         if ((version /= 4 .and. version /= 5) .or. &
@@ -2226,44 +2324,89 @@ contains
         dataset%filter_mask = mask
     end subroutine parse_layout_message
 
-    subroutine parse_v1_chunk_btree(this, address, rank, dataset, status)
+    recursive subroutine parse_v1_chunk_btree(this, address, rank, parent_level, &
+            dataset, status)
+        !! Append the chunks below one node of a version-1 chunk index.
         class(hdf5_file_t), intent(inout) :: this
         integer(int64), intent(in) :: address
-        integer, intent(in) :: rank
+        integer, intent(in) :: rank, parent_level
         type(hdf5_dataset_t), intent(inout) :: dataset
         type(fortio_status_t), intent(inout) :: status
-        integer(int8) :: signature(4), node_type, level
+        integer(int8) :: signature(4), node_type, level_byte
         integer(int16) :: entries_i16
         integer(int32) :: chunk_size_i32, filter_mask_i32
         integer(int64) :: ignored
-        integer :: i, entries
+        type(hdf5_chunk_t), allocatable :: entries(:)
+        integer :: i, j, level
 
         call this%reader%seek(this%base_address + address + 1)
         call this%reader%read_bytes(signature, status)
         call this%reader%read_i8(node_type, status)
-        call this%reader%read_i8(level, status)
+        call this%reader%read_i8(level_byte, status)
         call this%reader%read_le_i16(entries_i16, status)
         if (.not. status%ok()) return
-        entries = int(entries_i16)
+        level = byte_value(level_byte)
         if (any(signature /= [int(iachar("T"), int8), int(iachar("R"), int8), &
             int(iachar("E"), int8), int(iachar("E"), int8)]) .or. &
-            byte_value(node_type) /= 1 .or. byte_value(level) /= 0 .or. &
-            entries /= 1) then
-            call status%set(FORTIO_ENOTSUP, &
-                "only one leaf chunk in a version-1 HDF5 chunk index is supported")
+            byte_value(node_type) /= 1 .or. entries_i16 < 0 .or. &
+            (parent_level >= 0 .and. level /= parent_level - 1)) then
+            call status%set(FORTIO_EFORMAT, "invalid HDF5 version-1 chunk index")
             return
         end if
         call skip_bytes(this%reader, 2_int64*this%offset_size)
-        call this%reader%read_le_i32(chunk_size_i32, status)
-        call this%reader%read_le_i32(filter_mask_i32, status)
-        do i = 1, rank
+        allocate(entries(entries_i16))
+        do i = 1, size(entries)
+            allocate(entries(i)%offset(rank - 1))
+            call this%reader%read_le_i32(chunk_size_i32, status)
+            call this%reader%read_le_i32(filter_mask_i32, status)
+            do j = 1, rank - 1
+                call this%reader%read_le_i64(entries(i)%offset(j), status)
+            end do
             call this%reader%read_le_i64(ignored, status)
+            call read_unsigned(this%reader, this%offset_size, entries(i)%address, status)
+            if (.not. status%ok()) return
+            entries(i)%stored_size = iand(int(chunk_size_i32, int64), &
+                int(z'ffffffff', int64))
+            entries(i)%filter_mask = filter_mask_i32
         end do
-        call read_unsigned(this%reader, this%offset_size, dataset%data_address, status)
-        if (.not. status%ok()) return
-        dataset%data_size = int(chunk_size_i32, int64)
-        dataset%filter_mask = filter_mask_i32
+        if (level == 0) then
+            call append_chunks(dataset%chunks, entries)
+            return
+        end if
+        do i = 1, size(entries)
+            call parse_v1_chunk_btree(this, entries(i)%address, rank, level, dataset, &
+                status)
+            if (.not. status%ok()) return
+        end do
     end subroutine parse_v1_chunk_btree
+
+    subroutine append_chunks(chunks, entries)
+        type(hdf5_chunk_t), allocatable, intent(inout) :: chunks(:)
+        type(hdf5_chunk_t), intent(in) :: entries(:)
+        type(hdf5_chunk_t), allocatable :: temporary(:)
+        integer :: count
+
+        count = size(chunks)
+        allocate(temporary(count + size(entries)))
+        temporary(:count) = chunks
+        temporary(count + 1:) = entries
+        call move_alloc(temporary, chunks)
+    end subroutine append_chunks
+
+    subroutine reduce_single_chunk(dataset)
+        !! One chunk with the shape of the dataset is a plain extent.
+        type(hdf5_dataset_t), intent(inout) :: dataset
+
+        if (.not. allocated(dataset%chunks)) return
+        if (.not. allocated(dataset%dimensions)) return
+        if (size(dataset%chunks) /= 1) return
+        if (size(dataset%chunk_shape) /= size(dataset%dimensions)) return
+        if (any(dataset%chunk_shape /= dataset%dimensions)) return
+        dataset%data_address = dataset%chunks(1)%address
+        dataset%data_size = dataset%chunks(1)%stored_size
+        dataset%filter_mask = dataset%chunks(1)%filter_mask
+        deallocate(dataset%chunks)
+    end subroutine reduce_single_chunk
 
     subroutine parse_filter_message(this, dataset, status)
         class(hdf5_file_t), intent(inout) :: this
@@ -2315,12 +2458,13 @@ contains
             filter_id == H5_FILTER_SHUFFLE
     end function filter_is_supported
 
-    subroutine reject_applied_filters(dataset, status)
+    subroutine reject_applied_filters(dataset, filter_mask, status)
         !! Reject chunk bytes whose active pipeline still holds a filter fortio
         !! cannot undo, so stored bytes are never handed back as decoded numbers.
         !! Filters the chunk mask marks as skipped stay accepted, and supported
         !! filters keep the pipeline position they were recorded at.
         type(hdf5_dataset_t), intent(in) :: dataset
+        integer, intent(in) :: filter_mask
         type(fortio_status_t), intent(inout) :: status
         integer :: i
 
@@ -2330,7 +2474,7 @@ contains
             if (filter_is_supported(dataset%filter_ids(i))) cycle
             ! Only the first 32 entries can be recorded as skipped in a chunk mask.
             if (i <= H5_FILTER_MASK_BITS) then
-                if (btest(dataset%filter_mask, i - 1)) cycle
+                if (btest(filter_mask, i - 1)) cycle
             end if
             call status%set(FORTIO_ENOTSUP, &
                 "HDF5 chunk applies an unsupported filter")
