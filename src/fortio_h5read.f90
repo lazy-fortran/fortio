@@ -34,6 +34,7 @@ module fortio_h5read
 
     !> Layout of a dataset whose elements are in other files.
     integer, parameter :: LAYOUT_EXTERNAL = -2
+    integer, parameter :: REMEMBERED = 8
 
     !> Element type without its members. The members and the base of a datatype
     !> carry only this part, because nvfortran rejects recursive allocatable types.
@@ -144,6 +145,12 @@ module fortio_h5read
         type(chunk_list_t), allocatable :: chunks
     end type dataset_t
 
+    !> A dataset that was read before another one was selected.
+    type :: recent_t
+        integer(int64) :: address = UNDEFINED
+        type(dataset_t), allocatable :: data
+    end type recent_t
+
     type, public :: h5_reader_t
         private
         type(file_map_t) :: map
@@ -162,7 +169,11 @@ module fortio_h5read
         !> The object used last and, if it is a dataset, its description.
         integer(int64) :: selected = UNDEFINED
         logical :: selected_dataset = .false.
-        type(dataset_t) :: data
+        type(dataset_t), allocatable :: data
+        integer(int64) :: data_address = UNDEFINED
+        !> Chunked datasets with their chunks, so that a program can read several in turn.
+        type(recent_t) :: recent(REMEMBERED)
+        integer :: turn = 0
         integer(int64) :: gheap_address = UNDEFINED
         integer(int64), allocatable :: gheap_index(:), gheap_offset(:), gheap_size(:)
     contains
@@ -414,6 +425,7 @@ contains
         class(h5_reader_t), intent(inout) :: this
         type(fortio_status_t), intent(inout) :: status
         type(status_t) :: outcome
+        integer :: i
 
         this%m => null()
         call file_unmap(this%map, outcome)
@@ -422,6 +434,12 @@ contains
         if (allocated(this%groups)) deallocate (this%groups)
         this%gheap_address = UNDEFINED
         this%selected = UNDEFINED
+        this%data_address = UNDEFINED
+        if (allocated(this%data)) deallocate (this%data)
+        this%recent%address = UNDEFINED
+        do i = 1, REMEMBERED
+            if (allocated(this%recent(i)%data)) deallocate (this%recent(i)%data)
+        end do
         this%bad = .false.
         call status%clear()
     end subroutine reader_close
@@ -1082,19 +1100,47 @@ contains
         class(h5_reader_t), intent(inout) :: this
         integer(int64), intent(in) :: address
         type(object_t) :: obj
-        type(dataset_t) :: d
+        type(dataset_t), allocatable :: d
+        integer :: i
 
         if (this%selected == address) return
         this%selected = UNDEFINED
-        obj = this%parse_object(address)
-        if (this%bad) return
-        this%selected_dataset = &
-            any(obj%messages(:obj%count)%kind == 1)
-        if (this%selected_dataset) d = this%dataset(obj)
-        if (this%bad) return
-        this%data = d
+        do i = 1, REMEMBERED
+            if (this%recent(i)%address /= address) cycle
+            call move_alloc(this%recent(i)%data, d)
+            this%recent(i)%address = UNDEFINED
+            exit
+        end do
+        if (allocated(d) .or. this%data_address == address) then
+            this%selected_dataset = .true.
+        else
+            obj = this%parse_object(address)
+            if (this%bad) return
+            this%selected_dataset = any(obj%messages(:obj%count)%kind == 1)
+            if (this%selected_dataset) then
+                allocate (d)
+                d = this%dataset(obj)
+            end if
+            if (this%bad) return
+        end if
+        if (allocated(d)) then
+            call put_aside(this)
+            call move_alloc(d, this%data)
+            this%data_address = address
+        end if
         this%selected = address
     end subroutine select
+
+    !> Keeps the dataset read last if it has chunks, instead of the oldest one.
+    subroutine put_aside(this)
+        class(h5_reader_t), intent(inout) :: this
+
+        if (.not. allocated(this%data)) return
+        if (.not. allocated(this%data%chunks)) return
+        this%turn = 1 + mod(this%turn, REMEMBERED)
+        call move_alloc(this%data, this%recent(this%turn)%data)
+        this%recent(this%turn)%address = this%data_address
+    end subroutine put_aside
 
     function dataset(this, obj) result(d)
         class(h5_reader_t), intent(inout) :: this
@@ -1601,8 +1647,8 @@ contains
             if (this%bad) return
             needed = product((this%data%dims - 1) / this%data%chunk + 1)
             if (this%data%chunks%count < needed) call set_fill()
-            call read_chunks(this%m, this%data%chunks, this%data%chunk, this%data%type%size, &
-                this%data%filters, start, count, out, code)
+            call read_chunks(this%m, this%data%chunks, this%data%dims, this%data%chunk, &
+                this%data%type%size, this%data%filters, start, count, out, code)
             select case (code)
             case (CHUNK_OK)
                 continue

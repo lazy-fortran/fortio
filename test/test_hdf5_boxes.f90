@@ -52,6 +52,7 @@ program test_hdf5_boxes
     end do
     close (unit)
     if (datasets /= 372) error stop "datasets are missing"
+    call check_planes()
     call file%close(status)
 
 contains
@@ -102,6 +103,30 @@ contains
         end do
         deallocate (values)
     end subroutine check_box
+
+    !> Single planes of two compressed datasets in turn, in an order that comes back to
+    !> chunks which had to leave the memory.
+    subroutine check_planes()
+        integer, parameter :: PLANES = 400
+        integer :: k
+
+        signed = 1
+        rank = 3
+        path = trim(directory) // "/wide.h5"
+        call file%open(trim(path), status)
+        if (.not. status%ok()) error stop status%message
+        do k = 0, PLANES - 1
+            start = [integer(int64) :: mod(197 * k, PLANES), 0, 0]
+            name = "wide"
+            extent = [integer(int64) :: PLANES, 200, 150]
+            count = [integer(int64) :: 1, 200, 150]
+            call check_box()
+            name = "narrow"
+            extent = [integer(int64) :: PLANES, 20, 30]
+            count = [integer(int64) :: 1, 20, 30]
+            call check_box()
+        end do
+    end subroutine check_planes
 
     !> Correct rounding of unsigned integers above 2**63.
     subroutine check_large()

@@ -60,3 +60,9 @@ with open(f"{directory}/list", "w") as listing:
                 shuffle=True)
             # The largest values and a number that is rounded once.
             handle["large"] = np.array([2**64 - 1, 2**63, 2**63 + 1025, 2**53 + 1], "<u8")
+
+# More data than fortio keeps in memory, and a second dataset to read in turn.
+with h5py.File(f"{directory}/wide.h5", "w") as handle:
+    for name, shape in (("wide", (400, 200, 150)), ("narrow", (400, 20, 30))):
+        handle.create_dataset(name, data=numbers(shape, "<f8"), compression="gzip", compression_opts=1,
+                              chunks=(16, min(50, shape[1]), shape[2]))
