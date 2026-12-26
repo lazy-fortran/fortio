@@ -172,7 +172,9 @@ module fortio_h5read
         type(dataset_t), allocatable :: data
         integer(int64) :: data_address = UNDEFINED
         !> Chunked datasets with their chunks, so that a program can read several in turn.
-        type(recent_t) :: recent(REMEMBERED)
+        !> Allocatable because gfortran 16 finalizes a fixed-size array of a type with nested
+        !> allocatable components at a wrong address.
+        type(recent_t), allocatable :: recent(:)
         integer :: turn = 0
         integer(int64) :: gheap_address = UNDEFINED
         integer(int64), allocatable :: gheap_index(:), gheap_offset(:), gheap_size(:)
@@ -371,6 +373,7 @@ contains
             call status%set(FORTIO_EIO, "cannot open " // path)
             return
         end if
+        allocate (this%recent(REMEMBERED))
         this%length = size(this%map%bytes, kind=int64)
         this%m(0:this%length - 1) => this%map%bytes
         ! the superblock is at 0, 512, 1024, 2048, ...
@@ -425,7 +428,6 @@ contains
         class(h5_reader_t), intent(inout) :: this
         type(fortio_status_t), intent(inout) :: status
         type(status_t) :: outcome
-        integer :: i
 
         this%m => null()
         call file_unmap(this%map, outcome)
@@ -436,10 +438,7 @@ contains
         this%selected = UNDEFINED
         this%data_address = UNDEFINED
         if (allocated(this%data)) deallocate (this%data)
-        this%recent%address = UNDEFINED
-        do i = 1, REMEMBERED
-            if (allocated(this%recent(i)%data)) deallocate (this%recent(i)%data)
-        end do
+        if (allocated(this%recent)) deallocate (this%recent)
         this%bad = .false.
         call status%clear()
     end subroutine reader_close
