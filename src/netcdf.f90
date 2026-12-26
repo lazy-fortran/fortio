@@ -563,16 +563,22 @@ contains
         end if
     end function slot_of
 
+    pure integer function prefix_length(ncid) result(length)
+        integer, intent(in) :: ncid
+
+        length = 0
+        if (ncid > MAX_OPEN_FILES .and. ncid <= MAX_OPEN_FILES + MAX_GROUP_HANDLES) then
+            if (group_handles(ncid - MAX_OPEN_FILES)%slot > 0) &
+                length = len(group_handles(ncid - MAX_OPEN_FILES)%path) + 1
+        end if
+    end function prefix_length
+
     !> Path of the group of `ncid` followed by "/", empty for the root group.
     function group_prefix(ncid) result(prefix)
         integer, intent(in) :: ncid
-        character(len=:), allocatable :: prefix
+        character(len=prefix_length(ncid)) :: prefix
 
-        prefix = ""
-        if (ncid > MAX_OPEN_FILES .and. ncid <= MAX_OPEN_FILES + MAX_GROUP_HANDLES) then
-            if (group_handles(ncid - MAX_OPEN_FILES)%slot > 0) &
-                prefix = group_handles(ncid - MAX_OPEN_FILES)%path//"/"
-        end if
+        if (len(prefix) > 0) prefix = group_handles(ncid - MAX_OPEN_FILES)%path//"/"
     end function group_prefix
 
     !> The handle of group `path` in file `slot`, created on first use.
@@ -617,7 +623,7 @@ contains
     !> The last path component of a stored name.
     function leaf_name(path) result(leaf)
         character(len=*), intent(in) :: path
-        character(len=:), allocatable :: leaf
+        character(len=len(path) - scan(path, "/", back=.true.)) :: leaf
 
         leaf = path(scan(path, "/", back=.true.) + 1:)
     end function leaf_name
@@ -627,7 +633,7 @@ contains
     function attribute_key(ncid, varid, name) result(key)
         integer, intent(in) :: ncid, varid
         character(len=*), intent(in) :: name
-        character(len=:), allocatable :: key
+        character(len=len_trim(name) + merge(prefix_length(ncid), 0, varid == NF90_GLOBAL)) :: key
 
         key = trim(name)
         if (varid == NF90_GLOBAL) key = group_prefix(ncid)//trim(name)
@@ -1725,7 +1731,7 @@ contains
 
     pure function child_path(path, name) result(child)
         character(len=*), intent(in) :: path, name
-        character(len=:), allocatable :: child
+        character(len=len(path) + len_trim(name) + merge(1, 0, len(path) > 0)) :: child
 
         if (len(path) == 0) then
             child = trim(name)
