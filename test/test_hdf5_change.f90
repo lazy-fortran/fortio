@@ -14,6 +14,8 @@ program test_hdf5_change
 
     call get_command_argument(1, prefix)
     call get_command_argument(2, script)
+    if (len_trim(prefix) == 0) prefix = "fortio-change"
+    if (len_trim(script) == 0) script = "test/fixtures/hdf5_change.py"
     call python("make")
     do f = 1, 2
         call change(trim(prefix) // "-" // trim(FORMATS(f)) // ".h5")
