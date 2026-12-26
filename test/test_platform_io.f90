@@ -1,8 +1,8 @@
 program test_platform_io
-    use, intrinsic :: iso_c_binding, only: c_associated, c_int, c_loc, c_null_char, &
+    use, intrinsic :: iso_c_binding, only: c_associated, c_f_pointer, c_int, c_int64_t, c_loc, c_null_char, &
         c_ptr, c_size_t
     use, intrinsic :: iso_fortran_env, only: int8, int64
-    use fortio_posix, only: mapped_close, mapped_copy, mapped_open, posix_close, &
+    use fortio_posix, only: mapped_close, mapped_open, mapped_view, posix_close, &
         posix_create_write, posix_open_read, posix_pwrite
     implicit none
 
@@ -10,7 +10,9 @@ program test_platform_io
     integer :: unit
     integer(c_int) :: descriptor, code
     integer(int64) :: transferred
-    integer(int8), target :: expected(8), mapped_values(8)
+    integer(int8), target :: expected(8)
+    integer(int8), pointer :: mapped_values(:)
+    integer(c_int64_t) :: length
     integer(int8) :: stream_values(8)
     type(c_ptr) :: mapping
 
@@ -30,9 +32,8 @@ program test_platform_io
     if (descriptor < 0) error stop "platform read open failed"
     mapping = mapped_open(descriptor)
     if (.not. c_associated(mapping)) error stop "platform mapping failed"
-    transferred = mapped_copy(mapping, c_loc(mapped_values), &
-        int(size(mapped_values), c_size_t), 0_int64)
-    if (transferred /= size(mapped_values)) error stop "platform mapped copy failed"
+    call c_f_pointer(mapped_view(mapping, length), mapped_values, [8])
+    if (length /= size(expected)) error stop "platform mapping has the wrong length"
     if (any(mapped_values /= expected)) error stop "platform mapped values differ"
     code = mapped_close(mapping)
     if (code /= 0) error stop "platform unmapping failed"

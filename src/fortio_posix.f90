@@ -4,10 +4,9 @@ module fortio_posix
     private
 
     public :: posix_open_read, posix_open_write, posix_create_write, posix_close
-    public :: posix_sync
     public :: posix_truncate
-    public :: posix_path_exists, posix_pread, posix_pwrite, posix_pwrite_swap64
-    public :: mapped_open, mapped_copy, mapped_copy_swap64, mapped_close, mapped_view
+    public :: posix_path_exists, posix_pwrite
+    public :: mapped_open, mapped_close, mapped_view
     public :: handle_table_lock, handle_table_unlock
     public :: write_session_lock, write_session_unlock
 
@@ -44,12 +43,6 @@ module fortio_posix
             integer(c_int) :: code
         end function posix_close
 
-        function posix_sync(descriptor) bind(C, name="fortio_posix_sync") result(code)
-            import :: c_int
-            integer(c_int), value :: descriptor
-            integer(c_int) :: code
-        end function posix_sync
-
         function posix_truncate(descriptor, length) &
                 bind(C, name="fortio_posix_truncate") result(code)
             import :: c_int, c_int64_t
@@ -57,16 +50,6 @@ module fortio_posix
             integer(c_int64_t), value :: length
             integer(c_int) :: code
         end function posix_truncate
-
-        function posix_pread(descriptor, buffer, count, offset) &
-                bind(C, name="fortio_posix_pread") result(bytes_read)
-            import :: c_int, c_int64_t, c_ptr, c_size_t
-            integer(c_int), value :: descriptor
-            type(c_ptr), value :: buffer
-            integer(c_size_t), value :: count
-            integer(c_int64_t), value :: offset
-            integer(c_int64_t) :: bytes_read
-        end function posix_pread
 
         function posix_pwrite(descriptor, buffer, count, offset) &
                 bind(C, name="fortio_posix_pwrite") result(bytes_written)
@@ -78,39 +61,11 @@ module fortio_posix
             integer(c_int64_t) :: bytes_written
         end function posix_pwrite
 
-        function posix_pwrite_swap64(descriptor, buffer, count, offset) &
-                bind(C, name="fortio_posix_pwrite_swap64") result(bytes_written)
-            import :: c_int, c_int64_t, c_ptr, c_size_t
-            integer(c_int), value :: descriptor
-            type(c_ptr), value :: buffer
-            integer(c_size_t), value :: count
-            integer(c_int64_t), value :: offset
-            integer(c_int64_t) :: bytes_written
-        end function posix_pwrite_swap64
-
         function mapped_open(descriptor) bind(C, name="fortio_mapped_open") result(mapping)
             import :: c_int, c_ptr
             integer(c_int), value :: descriptor
             type(c_ptr) :: mapping
         end function mapped_open
-
-        function mapped_copy(mapping, buffer, count, offset) &
-                bind(C, name="fortio_mapped_copy") result(bytes_copied)
-            import :: c_int64_t, c_ptr, c_size_t
-            type(c_ptr), value :: mapping, buffer
-            integer(c_size_t), value :: count
-            integer(c_int64_t), value :: offset
-            integer(c_int64_t) :: bytes_copied
-        end function mapped_copy
-
-        function mapped_copy_swap64(mapping, buffer, count, offset) &
-                bind(C, name="fortio_mapped_copy_swap64") result(bytes_copied)
-            import :: c_int64_t, c_ptr, c_size_t
-            type(c_ptr), value :: mapping, buffer
-            integer(c_size_t), value :: count
-            integer(c_int64_t), value :: offset
-            integer(c_int64_t) :: bytes_copied
-        end function mapped_copy_swap64
 
         function mapped_view(mapping, length) bind(C, name="fortio_mapped_view") result(address)
             import :: c_int64_t, c_ptr

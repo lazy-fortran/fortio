@@ -449,10 +449,11 @@ contains
         integer(c_int), value :: ncid, varid
         integer(c_size_t), intent(in) :: startp(*), countp(*)
         real(c_double), intent(out) :: ip(*)
-        real(real64), allocatable :: values(:)
+        integer(int64), allocatable :: first(:), number(:)
 
-        code = hyperslab(ncid, varid, startp, countp, values)
-        if (code == NC_NOERR) ip(:size(values)) = values
+        code = box(ncid, varid, startp, countp, first, number)
+        if (code == NC_NOERR) code = c_code(fortio_get_vara_r64(int(ncid), int(varid) + 1, &
+            first, number, ip(:product(number))), MISSING_VARIABLE)
     end function nc_get_vara_double
 
     integer(c_int) function nc_get_vara_int(ncid, varid, startp, countp, ip) &
@@ -460,65 +461,28 @@ contains
         integer(c_int), value :: ncid, varid
         integer(c_size_t), intent(in) :: startp(*), countp(*)
         integer(c_int), intent(out) :: ip(*)
-        real(real64), allocatable :: values(:)
+        integer(int64), allocatable :: first(:), number(:)
 
-        code = hyperslab(ncid, varid, startp, countp, values)
-        if (code /= NC_NOERR) return
-        if (any(values /= anint(values)) .or. any(abs(values) > real(huge(ip(1)), real64))) then
-            code = NC_ERANGE
-            return
-        end if
-        ip(:size(values)) = int(values, c_int)
+        code = box(ncid, varid, startp, countp, first, number)
+        if (code == NC_NOERR) code = c_code(fortio_get_vara_i32(int(ncid), int(varid) + 1, &
+            first, number, ip(:product(number))), MISSING_VARIABLE)
     end function nc_get_vara_int
 
-    !> The block start(:) to start(:) + count(:) - 1 (0-based, C order) of a
-    !> numeric variable, in C order.
-    integer(c_int) function hyperslab(ncid, varid, startp, countp, slab) result(code)
+    !> The box of a variable from start (0-based) with count elements, in C order.
+    integer(c_int) function box(ncid, varid, startp, countp, first, number) result(code)
         integer(c_int), intent(in) :: ncid, varid
         integer(c_size_t), intent(in) :: startp(*), countp(*)
-        real(real64), allocatable, intent(out) :: slab(:)
-        real(real64), allocatable :: values(:)
-        integer(int64), allocatable :: lengths(:), stride(:), index(:)
-        integer(int64) :: k, offset
-        integer :: rank, d
+        integer(int64), allocatable, intent(out) :: first(:), number(:)
+        integer(int64), allocatable :: lengths(:)
 
-        allocate(slab(0))
+        allocate(first(0), number(0))
         code = c_code(fortio_variable_shape(int(ncid), int(varid) + 1, lengths), &
             MISSING_VARIABLE)
         if (code /= NC_NOERR) return
-        rank = size(lengths)
-        do d = 1, rank
-            if (countp(d) > 0 .and. startp(d) + countp(d) > lengths(d)) then
-                code = NC_EINVAL
-                return
-            end if
-        end do
-        code = c_code(fortio_get_var_flat(int(ncid), int(varid) + 1, values), MISSING_VARIABLE)
-        if (code /= NC_NOERR) return
-        if (rank == 0) then
-            slab = values
-            return
-        end if
-        allocate(stride(rank), index(rank))
-        stride(rank) = 1
-        do d = rank - 1, 1, -1
-            stride(d) = stride(d + 1)*lengths(d + 1)
-        end do
-        deallocate(slab)
-        allocate(slab(product(int(countp(:rank), int64))))
-        if (size(slab) == 0) return
-        index = 0
-        do k = 1, size(slab, kind=int64)
-            offset = sum((int(startp(:rank), int64) + index)*stride) + 1
-            slab(k) = values(offset)
-            ! Advance the last (fastest) index first, as C order does.
-            do d = rank, 1, -1
-                index(d) = index(d) + 1
-                if (index(d) < countp(d)) exit
-                index(d) = 0
-            end do
-        end do
-    end function hyperslab
+        first = int(startp(:size(lengths)), int64)
+        number = int(countp(:size(lengths)), int64)
+        if (any(first < 0 .or. number < 0 .or. first > lengths - number)) code = NC_EINVAL
+    end function box
 
     !> netCDF-C's code for a fortio status. Fortio reports every missing
     !> object alike; `missing` says which kind the caller looked up.

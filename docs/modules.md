@@ -20,7 +20,7 @@ call sites. The generated API reference documents individual procedures.
 | `fortio_h5read` | General HDF5 and NetCDF-4 read access: every layout, chunk index, datatype class, link and attribute storage |
 | `fortio_h5write` | General HDF5 writer: groups, numeric, complex and variable-length string data, attributes, committed types, NetCDF-4 dimension scales |
 | `fortio_hdf5_reader`, `fortio_hdf5_writer` | Shared HDF5 and NetCDF-4 storage |
-| `fortio_deflate`, `fortio_compression` | Compression and decompression |
+| `fortio_compression`, `fortio_shuffle` | Compression, decompression and the shuffle filter |
 | `fortio_zip` | ZIP32 archive output |
 | `fortio_bytes`, `fortio_checksum`, `fortio_posix` | Byte conversion, checksums and platform file access |
 

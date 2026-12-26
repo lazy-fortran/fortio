@@ -8,9 +8,7 @@
 #include <string.h>
 #include <unistd.h>
 
-int64_t fortio_posix_pread(int, void *, size_t, int64_t);
 int64_t fortio_posix_pwrite(int, const void *, size_t, int64_t);
-ssize_t __real_pread(int, void *, size_t, off_t);
 ssize_t __real_pwrite(int, const void *, size_t, off_t);
 
 static int inject, calls, stop_after;
@@ -23,16 +21,6 @@ static int interrupt(void)
         return 1;
     }
     return 0;
-}
-
-ssize_t __wrap_pread(int fd, void *data, size_t count, off_t offset)
-{
-    if (inject) {
-        if (interrupt()) return -1;
-        if (stop_after && calls > stop_after) return 0;
-        if (count > 13) count = 13;
-    }
-    return __real_pread(fd, data, count, offset);
 }
 
 ssize_t __wrap_pwrite(int fd, const void *data, size_t count, off_t offset)
@@ -67,17 +55,8 @@ int main(void)
     check(fortio_posix_pwrite(fd, expected, sizeof(expected), 29) == 257,
         "short/interrupted writes must complete");
     inject = 0;
-    check(__real_pread(fd, actual, sizeof(actual), 29) == 257 &&
+    check(pread(fd, actual, sizeof(actual), 29) == 257 &&
         memcmp(actual, expected, sizeof(actual)) == 0, "written data/offset changed");
-    inject = 1;
-    calls = 0;
-    memset(actual, 0, sizeof(actual));
-    check(fortio_posix_pread(fd, actual, sizeof(actual), 29) == 257 &&
-        memcmp(actual, expected, sizeof(actual)) == 0,
-        "short/interrupted reads must preserve data");
-    inject = 0;
-    check(fortio_posix_pread(fd, actual, sizeof(actual), 280) == 6,
-        "EOF must return the available bytes");
     inject = 1;
     stop_after = 2;
     calls = 0;
@@ -86,7 +65,7 @@ int main(void)
     inject = 0;
     check(fortio_posix_pwrite(-1, expected, 1, 0) == -1,
         "invalid descriptor must fail");
-    check(fortio_posix_pread(fd, actual, 2, INT64_MAX) == -1,
+    check(fortio_posix_pwrite(fd, actual, 2, INT64_MAX) == -1,
         "offset overflow must fail");
     close(fd);
 
@@ -100,7 +79,7 @@ int main(void)
         "Linux >2 GiB write must complete");
     close(fd);
     free(buffer);
-    puts("short transfers, EINTR, EOF, no-progress and >2 GiB write: PASS");
+    puts("short transfers, EINTR, no-progress and >2 GiB write: PASS");
     return 0;
 }
 #endif

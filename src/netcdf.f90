@@ -1,9 +1,11 @@
 module netcdf
     use, intrinsic :: iso_fortran_env, only: int8, int32, int64, real32, real64
-    use fortio_bytes, only: decode_be_i32, decode_be_i64
     use fortio_netcdf_classic, only: classic_file_t, classic_dimension_t, &
         classic_attribute_t, classic_variable_t, NC_BYTE, NC_CHAR, NC_SHORT, &
-        NC_INT, NC_FLOAT, NC_DOUBLE
+        NC_INT, NC_FLOAT, NC_DOUBLE, NC_UBYTE, NC_USHORT, NC_UINT, NC_INT64, NC_UINT64, &
+        NC_STRING, convert_r64_to_i32, attribute_r64, attribute_i32
+    use fortio_byte_order, only: exchange
+    use fortio_h5read, only: H5_INTEGER, H5_FLOAT, H5_STRING, H5_VLEN
     use fortio_hdf5_reader, only: hdf5_file_t, hdf5_attribute_t
     use fortio_hdf5_writer, only: hdf5_text_attribute_fits, hdf5_i32_attribute_fits
     use fortio_netcdf_writer, only: classic_writer_t
@@ -42,8 +44,12 @@ module netcdf
     integer, parameter, public :: NF90_INT = NC_INT
     integer, parameter, public :: NF90_FLOAT = NC_FLOAT
     integer, parameter, public :: NF90_DOUBLE = NC_DOUBLE
-    integer, parameter, public :: NF90_INT64 = 10
-    integer, parameter, public :: NF90_STRING = 12
+    integer, parameter, public :: NF90_UBYTE = NC_UBYTE
+    integer, parameter, public :: NF90_USHORT = NC_USHORT
+    integer, parameter, public :: NF90_UINT = NC_UINT
+    integer, parameter, public :: NF90_INT64 = NC_INT64
+    integer, parameter, public :: NF90_UINT64 = NC_UINT64
+    integer, parameter, public :: NF90_STRING = NC_STRING
 
     integer, parameter :: MAX_OPEN_FILES = 32
     type :: netcdf4_group_t
@@ -55,9 +61,11 @@ module netcdf
         type(classic_dimension_t), allocatable :: dimensions(:)
         type(classic_attribute_t), allocatable :: global_attributes(:)
         type(classic_variable_t), allocatable :: variables(:)
+        !> Used elements of `dimensions` and `variables` while the file is being opened.
+        integer :: ndimensions = 0, nvariables = 0
     end type netcdf4_file_t
-    type(classic_file_t), save :: files(MAX_OPEN_FILES)
-    type(netcdf4_file_t), save :: netcdf4_files(MAX_OPEN_FILES)
+    type(classic_file_t), save, target :: files(MAX_OPEN_FILES)
+    type(netcdf4_file_t), save, target :: netcdf4_files(MAX_OPEN_FILES)
     type(classic_writer_t), save :: writers(MAX_OPEN_FILES)
     logical, save :: in_use(MAX_OPEN_FILES) = .false.
     logical, save :: writing(MAX_OPEN_FILES) = .false.
@@ -113,7 +121,8 @@ module netcdf
     public :: nf90_inquire_attribute, nf90_get_att
     public :: nf90_put_att, nf90_redef, nf90_def_grp, nf90_inq_ncid
     public :: nf90_def_var_deflate, nf90_def_var_chunking
-    public :: fortio_variable_shape, fortio_dimension_length, fortio_get_var_flat
+    public :: fortio_variable_shape, fortio_dimension_length
+    public :: fortio_get_vara_r64, fortio_get_vara_i32
     public :: fortio_root_ncid
 
 contains
@@ -503,62 +512,29 @@ contains
         code = NF90_NOERR
     end function fortio_variable_shape
 
-    !> All values of numeric variable `varid` as doubles in file (C) order,
-    !> for any rank. Classic integer variables of rank > 1 are not covered.
-    integer function fortio_get_var_flat(ncid, varid, values) result(code)
+    !> Numbers of a box in file (C) order: elements first + 1 to first + number of every
+    !> dimension.
+    integer function fortio_get_vara_r64(ncid, varid, first, number, value) result(code)
         integer, intent(in) :: ncid, varid
-        real(real64), allocatable, intent(out) :: values(:)
+        integer(int64), intent(in) :: first(:), number(:)
+        real(real64), intent(out), contiguous :: value(:)
         type(fortio_status_t) :: status
-        integer, allocatable :: source_shape(:)
-        integer(int32), allocatable :: integers(:)
-        real(real64), allocatable :: r2(:, :), r3(:, :, :), r4(:, :, :, :)
-        integer :: slot, rank
 
-        allocate(values(0))
-        slot = slot_of(ncid)
-        if (.not. prepare_get(slot, varid, status)) then
-            code = status%code
-            return
-        end if
-        if (netcdf4_reading(slot)) then
-            call read_netcdf4_r64_flat(netcdf4_files(slot), varid, values, source_shape, status)
-            code = finish_status(status)
-            return
-        end if
-        rank = size(files(slot)%variable_shape(varid))
-        associate(name => files(slot)%variables(varid)%name)
-            if (files(slot)%variables(varid)%type_code == NF90_INT) then
-                if (rank > 1) then
-                    code = NF90_ENOTSUPPORT
-                    return
-                end if
-                call files(slot)%read_i32_1(name, integers, status)
-                if (status%ok()) values = real(integers, real64)
-            else
-                select case (rank)
-                case (0)
-                    deallocate(values)
-                    allocate(values(1))
-                    call files(slot)%read_r64_scalar(name, values(1), status)
-                case (1)
-                    call files(slot)%read_r64_1(name, values, status)
-                case (2)
-                    call files(slot)%read_r64_2(name, r2, status)
-                    if (status%ok()) values = reshape(r2, [size(r2)])
-                case (3)
-                    call files(slot)%read_r64_3(name, r3, status)
-                    if (status%ok()) values = reshape(r3, [size(r3)])
-                case (4)
-                    call files(slot)%read_r64_4(name, r4, status)
-                    if (status%ok()) values = reshape(r4, [size(r4)])
-                case default
-                    code = NF90_ENOTSUPPORT
-                    return
-                end select
-            end if
-        end associate
+        if (prepare_get(slot_of(ncid), varid, status)) call read_r64_box(slot_of(ncid), varid, &
+            first(size(first):1:-1), number(size(number):1:-1), value, status)
         code = finish_status(status)
-    end function fortio_get_var_flat
+    end function fortio_get_vara_r64
+
+    integer function fortio_get_vara_i32(ncid, varid, first, number, value) result(code)
+        integer, intent(in) :: ncid, varid
+        integer(int64), intent(in) :: first(:), number(:)
+        integer(int32), intent(out), contiguous :: value(:)
+        type(fortio_status_t) :: status
+
+        if (prepare_get(slot_of(ncid), varid, status)) call read_i32_box(slot_of(ncid), varid, &
+            first(size(first):1:-1), number(size(number):1:-1), value, status)
+        code = finish_status(status)
+    end function fortio_get_vara_i32
 
     !> The root group of the file that group `ncid` belongs to.
     integer function fortio_root_ncid(ncid) result(root)
@@ -861,13 +837,15 @@ contains
         integer :: ncid
         character(len=*), intent(in) :: name
         integer, intent(out), optional :: xtype, len
+        type(classic_attribute_t), pointer :: attribute
         integer :: attribute_id
         ncid = slot_of(group_ncid)
 
         code = find_attribute(ncid, varid, attribute_key(group_ncid, varid, name), attribute_id)
         if (code /= NF90_NOERR) return
-        if (present(xtype)) xtype = attribute_type(ncid, varid, attribute_id)
-        if (present(len)) len = attribute_length(ncid, varid, attribute_id)
+        attribute => attribute_at(ncid, varid, attribute_id)
+        if (present(xtype)) xtype = attribute%type_code
+        if (present(len)) len = attribute%element_count
     end function nf90_inquire_attribute
 
     integer function get_att_text(group_ncid, varid, name, value) result(code)
@@ -875,19 +853,21 @@ contains
         integer :: ncid
         character(len=*), intent(in) :: name
         character(len=*), intent(out) :: value
+        type(classic_attribute_t), pointer :: attribute
         integer :: attribute_id, i, count
         ncid = slot_of(group_ncid)
 
         code = find_attribute(ncid, varid, attribute_key(group_ncid, varid, name), attribute_id)
         if (code /= NF90_NOERR) return
-        if (attribute_type(ncid, varid, attribute_id) /= NF90_CHAR) then
+        attribute => attribute_at(ncid, varid, attribute_id)
+        if (attribute%type_code /= NF90_CHAR) then
             code = NF90_EINVAL
             return
         end if
-        count = attribute_length(ncid, varid, attribute_id)
+        count = attribute%element_count
         value = ""
         do i = 1, min(count, len(value))
-            value(i:i) = achar(attribute_byte(ncid, varid, attribute_id, i))
+            value(i:i) = achar(iand(int(attribute%bytes(i)), 255))
         end do
     end function get_att_text
 
@@ -908,45 +888,25 @@ contains
         integer :: ncid
         character(len=*), intent(in) :: name
         integer(int32), intent(out) :: value(:)
-        integer(int64) :: wide
-        integer :: attribute_id, i, width
+        type(fortio_status_t) :: status
+        type(classic_attribute_t), pointer :: attribute
+        integer :: attribute_id
         ncid = slot_of(group_ncid)
 
         code = find_attribute(ncid, varid, attribute_key(group_ncid, varid, name), attribute_id)
         if (code /= NF90_NOERR) return
-        if (size(value) /= attribute_length(ncid, varid, attribute_id)) then
+        attribute => attribute_at(ncid, varid, attribute_id)
+        if (size(value) /= attribute%element_count) then
             code = NF90_EINVAL
             return
         end if
-        select case (attribute_type(ncid, varid, attribute_id))
-        case (NF90_INT)
-            width = 4
-            do i = 1, size(value)
-                value(i) = decode_attribute_i32(ncid, varid, attribute_id, i, width)
-            end do
-        case (NF90_BYTE)
-            do i = 1, size(value)
-                value(i) = attribute_byte(ncid, varid, attribute_id, i)
-                if (value(i) > 127) value(i) = value(i) - 256
-            end do
-        case (NF90_SHORT)
-            width = 2
-            do i = 1, size(value)
-                value(i) = decode_attribute_i32(ncid, varid, attribute_id, i, width)
-            end do
-        case (NF90_INT64)
-            do i = 1, size(value)
-                wide = decode_attribute_i64(ncid, varid, attribute_id, i)
-                if (wide < int(-huge(value(i)) - 1, int64) .or. &
-                    wide > int(huge(value(i)), int64)) then
-                    code = NF90_ERANGE
-                    return
-                end if
-                value(i) = int(wide, int32)
-            end do
-        case default
+        if (attribute%type_code == NF90_FLOAT .or. attribute%type_code == NF90_DOUBLE) then
             code = NF90_EINVAL
-        end select
+            return
+        end if
+        call attribute_i32(attribute, value, status)
+        code = finish_status(status)
+        if (code == FORTIO_ETYPE) code = NF90_EINVAL
     end function get_att_i32_rank1
 
     integer function get_att_r64_scalar(group_ncid, varid, name, value) result(code)
@@ -966,51 +926,21 @@ contains
         integer :: ncid
         character(len=*), intent(in) :: name
         real(real64), intent(out) :: value(:)
-        integer(int8) :: bytes4(4), bytes8(8)
-        integer(int32) :: bits32
-        integer(int64) :: bits64
-        real(real32) :: value32
-        integer :: attribute_id, i, j, offset
+        type(fortio_status_t) :: status
+        type(classic_attribute_t), pointer :: attribute
+        integer :: attribute_id
         ncid = slot_of(group_ncid)
 
         code = find_attribute(ncid, varid, attribute_key(group_ncid, varid, name), attribute_id)
         if (code /= NF90_NOERR) return
-        if (size(value) /= attribute_length(ncid, varid, attribute_id)) then
+        attribute => attribute_at(ncid, varid, attribute_id)
+        if (size(value) /= attribute%element_count) then
             code = NF90_EINVAL
             return
         end if
-        select case (attribute_type(ncid, varid, attribute_id))
-        case (NF90_DOUBLE)
-            do i = 1, size(value)
-                offset = 8*(i - 1)
-                do j = 1, 8
-                    bytes8(j) = int(attribute_byte(ncid, varid, attribute_id, offset + j), int8)
-                end do
-                bits64 = decode_be_i64(bytes8)
-                value(i) = transfer(bits64, value(i))
-            end do
-        case (NF90_FLOAT)
-            do i = 1, size(value)
-                offset = 4*(i - 1)
-                do j = 1, 4
-                    bytes4(j) = int(attribute_byte(ncid, varid, attribute_id, offset + j), int8)
-                end do
-                bits32 = decode_be_i32(bytes4)
-                value32 = transfer(bits32, value32)
-                value(i) = real(value32, real64)
-            end do
-        case (NF90_INT, NF90_SHORT, NF90_BYTE)
-            do i = 1, size(value)
-                value(i) = real(decode_attribute_i32(ncid, varid, attribute_id, i, &
-                    type_width_compat(attribute_type(ncid, varid, attribute_id))), real64)
-            end do
-        case (NF90_INT64)
-            do i = 1, size(value)
-                value(i) = real(decode_attribute_i64(ncid, varid, attribute_id, i), real64)
-            end do
-        case default
-            code = NF90_EINVAL
-        end select
+        call attribute_r64(attribute, value, status)
+        code = finish_status(status)
+        if (code == FORTIO_ETYPE) code = NF90_EINVAL
     end function get_att_r64_rank1
 
     integer function put_att_text(group_ncid, varid, name, value) result(code)
@@ -1127,31 +1057,11 @@ contains
 
     integer function get_i32_scalar(group_ncid, varid, value) result(code)
         integer, intent(in) :: group_ncid, varid
-        integer :: ncid
         integer(int32), intent(out) :: value
-        type(fortio_status_t) :: status
-        real(real64), allocatable :: temporary(:)
-        integer, allocatable :: source_shape(:)
-        ncid = slot_of(group_ncid)
+        integer(int32) :: values(1)
 
-        if (.not. prepare_get(ncid, varid, status)) then
-            code = status%code
-            return
-        end if
-        if (netcdf4_reading(ncid)) then
-            call read_netcdf4_r64_flat(netcdf4_files(ncid), varid, temporary, &
-                source_shape, status)
-            if (status%ok()) then
-                if (size(temporary) /= 1) then
-                    call status%set(NF90_EINVAL, "variable is not scalar")
-                else
-                    call convert_r64_to_i32(temporary(1), value, status)
-                end if
-            end if
-        else
-            call files(ncid)%read_i32_scalar(files(ncid)%variables(varid)%name, value, status)
-        end if
-        code = finish_status(status)
+        code = get_i32(group_ncid, varid, values, [integer(int64) ::])
+        if (code == NF90_NOERR) value = values(1)
     end function get_i32_scalar
 
     integer function get_char_scalar(group_ncid, varid, value) result(code)
@@ -1166,17 +1076,13 @@ contains
             code = status%code
             return
         end if
-        if (netcdf4_reading(ncid)) then
-            call read_netcdf4_text(netcdf4_files(ncid), varid, text, status)
-            if (status%ok()) then
-                if (len(text) /= len(value)) then
-                    call status%set(NF90_EINVAL, "character destination shape mismatch")
-                else
-                    value = text
-                end if
+        call read_text(ncid, varid, text, status)
+        if (status%ok()) then
+            if (len(text) /= len(value)) then
+                call status%set(NF90_EINVAL, "character destination shape mismatch")
+            else
+                value = text
             end if
-        else
-            call files(ncid)%read_char_scalar(files(ncid)%variables(varid)%name, value, status)
         end if
         code = finish_status(status)
     end function get_char_scalar
@@ -1194,314 +1100,187 @@ contains
             code = status%code
             return
         end if
-        if (netcdf4_reading(ncid)) then
-            ! the fastest dimension holds the characters of one string
-            call read_netcdf4_text(netcdf4_files(ncid), varid, text, status)
-            n = len(value)
-            if (status%ok()) then
-                if (len(text) /= n*size(value)) then
-                    call status%set(NF90_EINVAL, "character destination shape mismatch")
-                else
-                    do i = 1, size(value)
-                        value(i) = text((i - 1)*n + 1:i*n)
-                    end do
-                end if
+        ! The fastest dimension holds the characters of one string.
+        call read_text(ncid, varid, text, status)
+        n = len(value)
+        if (status%ok()) then
+            if (len(text) /= n*size(value)) then
+                call status%set(NF90_EINVAL, "character destination shape mismatch")
+            else
+                do i = 1, size(value)
+                    value(i) = text((i - 1)*n + 1:i*n)
+                end do
             end if
-        else
-            call files(ncid)%read_char_1(files(ncid)%variables(varid)%name, value, status)
         end if
         code = finish_status(status)
     end function get_char_rank1
 
     integer function get_i32_rank1(group_ncid, varid, value, start, count) result(code)
         integer, intent(in) :: group_ncid, varid
-        integer :: ncid
-        integer(int32), intent(out) :: value(:)
+        integer(int32), intent(out), contiguous :: value(:)
         integer, intent(in), optional :: start(:), count(:)
-        integer(int32), allocatable :: temporary(:)
-        real(real64), allocatable :: numeric(:)
-        type(fortio_status_t) :: status
-        integer :: first(1), last(1)
-        integer, allocatable :: source_shape(:)
-        ncid = slot_of(group_ncid)
 
-        if (.not. prepare_get(ncid, varid, status)) then
-            code = status%code
-            return
-        end if
-        if (netcdf4_reading(ncid)) then
-            call read_netcdf4_r64_flat(netcdf4_files(ncid), varid, numeric, &
-                source_shape, status)
-            if (status%ok()) then
-                if (size(source_shape) /= 1) then
-                    call status%set(NF90_EINVAL, "variable rank does not match rank 1")
-                else
-                    allocate(temporary(size(numeric)))
-                    call convert_r64_array_to_i32(numeric, temporary, status)
-                end if
-            end if
-        else
-            source_shape = int(files(ncid)%variable_shape(varid))
-            if (size(source_shape) /= 1) &
-                call status%set(NF90_EINVAL, "variable rank does not match rank 1")
-            if (.not. status%ok()) then
-                code = finish_status(status)
-                return
-            end if
-            call files(ncid)%read_i32_1(files(ncid)%variables(varid)%name, temporary, status)
-        end if
-        if (status%ok()) call resolve_slice(source_shape, shape(value), start, count, &
-            first, last, status)
-        if (status%ok()) value = temporary(first(1):last(1))
-        code = finish_status(status)
+        code = get_i32(group_ncid, varid, value, shape(value, kind=int64), start, count)
     end function get_i32_rank1
 
     integer function get_r64_scalar(group_ncid, varid, value) result(code)
         integer, intent(in) :: group_ncid, varid
-        integer :: ncid
         real(real64), intent(out) :: value
-        type(fortio_status_t) :: status
-        real(real64), allocatable :: temporary(:)
-        integer, allocatable :: source_shape(:)
-        ncid = slot_of(group_ncid)
+        real(real64) :: values(1)
 
-        if (.not. prepare_get(ncid, varid, status)) then
-            code = status%code
-            return
-        end if
-        if (netcdf4_reading(ncid)) then
-            call read_netcdf4_r64_flat(netcdf4_files(ncid), varid, temporary, &
-                source_shape, status)
-            if (status%ok()) then
-                if (size(temporary) /= 1) then
-                    call status%set(NF90_EINVAL, "variable is not scalar")
-                else
-                    value = temporary(1)
-                end if
-            end if
-        else
-            call files(ncid)%read_r64_scalar(files(ncid)%variables(varid)%name, value, status)
-        end if
-        code = finish_status(status)
+        code = get_r64(group_ncid, varid, values, [integer(int64) ::])
+        if (code == NF90_NOERR) value = values(1)
     end function get_r64_scalar
 
     integer function get_r64_rank1(group_ncid, varid, value, start, count, map) result(code)
         integer, intent(in) :: group_ncid, varid
-        integer :: ncid
-        real(real64), intent(out) :: value(:)
+        real(real64), intent(out), contiguous :: value(:)
         integer, intent(in), optional :: start(:), count(:), map(:)
-        real(real64), allocatable :: temporary(:), mapped(:)
-        type(fortio_status_t) :: status
-        integer :: first(1), last(1)
-        integer, allocatable :: source_shape(:)
-        ncid = slot_of(group_ncid)
 
-        if (.not. prepare_get(ncid, varid, status)) then
-            code = status%code
-            return
-        end if
-        if (netcdf4_reading(ncid)) then
-            call read_netcdf4_r64_flat(netcdf4_files(ncid), varid, temporary, &
-                source_shape, status)
-        else
-            source_shape = int(files(ncid)%variable_shape(varid))
-            if (size(source_shape) /= 1) &
-                call status%set(NF90_EINVAL, "variable rank does not match rank 1")
-            if (.not. status%ok()) then
-                code = finish_status(status)
-                return
-            end if
-            call files(ncid)%read_r64_1(files(ncid)%variables(varid)%name, temporary, status)
-        end if
-        if (status%ok()) then
-            if (size(source_shape) /= 1) &
-                call status%set(NF90_EINVAL, "variable rank does not match rank 1")
-        end if
-        if (status%ok()) call resolve_slice(source_shape, shape(value), start, count, &
-            first, last, status, map)
-        if (status%ok()) then
-            if (present(map)) then
-                call map_r64_values(temporary(first(1):last(1)), &
-                    last - first + 1, map, size(value), mapped, status)
-                if (status%ok()) value = mapped
-            else
-                value = temporary(first(1):last(1))
-            end if
-        end if
-        code = finish_status(status)
+        code = get_r64(group_ncid, varid, value, shape(value, kind=int64), start, count, map)
     end function get_r64_rank1
 
     integer function get_r64_rank2(group_ncid, varid, value, start, count, map) result(code)
         integer, intent(in) :: group_ncid, varid
-        integer :: ncid
-        real(real64), intent(out) :: value(:, :)
+        real(real64), intent(out), contiguous, target :: value(:, :)
         integer, intent(in), optional :: start(:), count(:), map(:)
-        real(real64), allocatable :: temporary(:, :), selected(:, :), mapped(:), flat(:)
-        type(fortio_status_t) :: status
-        integer :: first(2), last(2)
-        integer, allocatable :: source_shape(:)
-        ncid = slot_of(group_ncid)
+        real(real64), pointer, contiguous :: flat(:)
 
-        if (.not. prepare_get(ncid, varid, status)) then
-            code = status%code
-            return
-        end if
-        if (.not. netcdf4_reading(ncid)) then
-            if (.not. present(start) .and. .not. present(count) .and. .not. present(map)) then
-                call files(ncid)%read_r64_2_into(files(ncid)%variables(varid)%name, &
-                    value, status)
-                code = finish_status(status)
-                return
-            end if
-        end if
-        if (netcdf4_reading(ncid)) then
-            call read_netcdf4_r64_flat(netcdf4_files(ncid), varid, flat, &
-                source_shape, status)
-            if (status%ok()) then
-                if (size(source_shape) /= 2) then
-                    call status%set(NF90_EINVAL, "variable rank does not match rank 2")
-                else
-                    allocate(temporary(source_shape(1), source_shape(2)))
-                    temporary = reshape(flat, [source_shape(1), source_shape(2)])
-                end if
-            end if
-        else
-            call files(ncid)%read_r64_2(files(ncid)%variables(varid)%name, temporary, status)
-        end if
-        if (status%ok()) call resolve_slice(shape(temporary), shape(value), start, count, &
-            first, last, status, map)
-        if (status%ok()) then
-            if (present(map)) then
-                selected = temporary(first(1):last(1), first(2):last(2))
-                call map_r64_values(reshape(selected, [size(selected)]), &
-                    shape(selected), map, size(value), mapped, status)
-                if (status%ok()) value = reshape(mapped, shape(value))
-            else
-                value = temporary(first(1):last(1), first(2):last(2))
-            end if
-        end if
-        code = finish_status(status)
+        flat(1:size(value)) => value
+        code = get_r64(group_ncid, varid, flat, shape(value, kind=int64), start, count, map)
     end function get_r64_rank2
 
     integer function get_r64_rank3(group_ncid, varid, value, start, count, map) result(code)
         integer, intent(in) :: group_ncid, varid
-        integer :: ncid
-        real(real64), intent(out) :: value(:, :, :)
+        real(real64), intent(out), contiguous, target :: value(:, :, :)
         integer, intent(in), optional :: start(:), count(:), map(:)
-        real(real64), allocatable :: temporary(:, :, :), selected(:, :, :), mapped(:), flat(:)
-        type(fortio_status_t) :: status
-        integer :: first(3), last(3)
-        integer, allocatable :: source_shape(:)
-        ncid = slot_of(group_ncid)
+        real(real64), pointer, contiguous :: flat(:)
 
-        if (.not. prepare_get(ncid, varid, status)) then
-            code = status%code
-            return
-        end if
-        if (netcdf4_reading(ncid)) then
-            call read_netcdf4_r64_flat(netcdf4_files(ncid), varid, flat, &
-                source_shape, status)
-            if (status%ok()) then
-                if (size(source_shape) /= 3) then
-                    call status%set(NF90_EINVAL, "variable rank does not match rank 3")
-                else
-                    allocate(temporary(source_shape(1), source_shape(2), source_shape(3)))
-                    temporary = reshape(flat, [source_shape(1), source_shape(2), &
-                        source_shape(3)])
-                end if
-            end if
-        else
-            call files(ncid)%read_r64_3(files(ncid)%variables(varid)%name, temporary, status)
-        end if
-        if (status%ok()) call resolve_slice(shape(temporary), shape(value), start, count, &
-            first, last, status, map)
-        if (status%ok()) then
-            if (present(map)) then
-                selected = temporary(first(1):last(1), first(2):last(2), &
-                    first(3):last(3))
-                call map_r64_values(reshape(selected, [size(selected)]), &
-                    shape(selected), map, size(value), mapped, status)
-                if (status%ok()) value = reshape(mapped, shape(value))
-            else
-                value = temporary(first(1):last(1), first(2):last(2), &
-                    first(3):last(3))
-            end if
-        end if
-        code = finish_status(status)
+        flat(1:size(value)) => value
+        code = get_r64(group_ncid, varid, flat, shape(value, kind=int64), start, count, map)
     end function get_r64_rank3
 
     integer function get_r64_rank4(group_ncid, varid, value, start, count, map) result(code)
         integer, intent(in) :: group_ncid, varid
-        integer :: ncid
-        real(real64), intent(out) :: value(:, :, :, :)
+        real(real64), intent(out), contiguous, target :: value(:, :, :, :)
         integer, intent(in), optional :: start(:), count(:), map(:)
-        real(real64), allocatable :: temporary(:, :, :, :), selected(:, :, :, :)
-        real(real64), allocatable :: mapped(:), flat(:)
-        type(fortio_status_t) :: status
-        integer :: first(4), last(4)
-        integer, allocatable :: source_shape(:)
-        ncid = slot_of(group_ncid)
+        real(real64), pointer, contiguous :: flat(:)
 
-        if (.not. prepare_get(ncid, varid, status)) then
-            code = status%code
-            return
-        end if
-        if (netcdf4_reading(ncid)) then
-            call read_netcdf4_r64_flat(netcdf4_files(ncid), varid, flat, &
-                source_shape, status)
-            if (status%ok()) then
-                if (size(source_shape) /= 4) then
-                    call status%set(NF90_EINVAL, "variable rank does not match rank 4")
-                else
-                    allocate(temporary(source_shape(1), source_shape(2), &
-                        source_shape(3), source_shape(4)))
-                    temporary = reshape(flat, [source_shape(1), source_shape(2), &
-                        source_shape(3), source_shape(4)])
-                end if
-            end if
-        else
-            call files(ncid)%read_r64_4(files(ncid)%variables(varid)%name, temporary, status)
-        end if
-        if (status%ok()) call resolve_slice(shape(temporary), shape(value), start, count, &
-            first, last, status, map)
+        flat(1:size(value)) => value
+        code = get_r64(group_ncid, varid, flat, shape(value, kind=int64), start, count, map)
+    end function get_r64_rank4
+
+    !> Numbers of a box into `value`, whose extents are `extents`.
+    integer function get_r64(group_ncid, varid, value, extents, start, count, map) result(code)
+        integer, intent(in) :: group_ncid, varid
+        real(real64), intent(out), contiguous :: value(:)
+        integer(int64), intent(in) :: extents(:)
+        integer, intent(in), optional :: start(:), count(:), map(:)
+        integer(int64), allocatable :: first(:), number(:)
+        real(real64), allocatable :: selected(:)
+        type(fortio_status_t) :: status
+        integer :: ncid
+
+        ncid = slot_of(group_ncid)
+        if (prepare_get(ncid, varid, status)) &
+            call resolve_box(ncid, varid, extents, first, number, status, start, count, map)
         if (status%ok()) then
             if (present(map)) then
-                selected = temporary(first(1):last(1), first(2):last(2), &
-                    first(3):last(3), first(4):last(4))
-                call map_r64_values(reshape(selected, [size(selected)]), &
-                    shape(selected), map, size(value), mapped, status)
-                if (status%ok()) value = reshape(mapped, shape(value))
+                allocate(selected(product(number)))
+                call read_r64_box(ncid, varid, first, number, selected, status)
+                if (status%ok()) call map_r64_values(selected, number, map, value, status)
             else
-                value = temporary(first(1):last(1), first(2):last(2), &
-                    first(3):last(3), first(4):last(4))
+                call read_r64_box(ncid, varid, first, number, value, status)
             end if
         end if
         code = finish_status(status)
-    end function get_r64_rank4
+    end function get_r64
 
-    subroutine read_netcdf4_r64_flat(file, varid, values, source_shape, status)
-        type(netcdf4_file_t), intent(inout) :: file
-        integer, intent(in) :: varid
-        real(real64), allocatable, intent(out) :: values(:)
-        integer, allocatable, intent(out) :: source_shape(:)
+    integer function get_i32(group_ncid, varid, value, extents, start, count) result(code)
+        integer, intent(in) :: group_ncid, varid
+        integer(int32), intent(out), contiguous :: value(:)
+        integer(int64), intent(in) :: extents(:)
+        integer, intent(in), optional :: start(:), count(:)
+        integer(int64), allocatable :: first(:), number(:)
+        type(fortio_status_t) :: status
+        integer :: ncid
+
+        ncid = slot_of(group_ncid)
+        if (prepare_get(ncid, varid, status)) &
+            call resolve_box(ncid, varid, extents, first, number, status, start, count)
+        if (status%ok()) call read_i32_box(ncid, varid, first, number, value, status)
+        code = finish_status(status)
+    end function get_i32
+
+    !> Elements first + 1 to first + number of every dimension, in Fortran order.
+    subroutine read_r64_box(slot, varid, first, number, value, status)
+        integer, intent(in) :: slot, varid
+        integer(int64), intent(in) :: first(:), number(:)
+        real(real64), intent(out), contiguous :: value(:)
         type(fortio_status_t), intent(inout) :: status
-        integer(int64), allocatable :: dimensions(:)
-        logical :: is_group
-        integer :: element_size, type_class, i
 
-        call file%hdf5%describe(file%variables(varid)%name, is_group, type_class, &
-            dimensions, status, element_size)
-        if (.not. status%ok()) return
-        if (is_group) then
-            call status%set(NF90_EINVAL, "numeric variable is a group")
+        if (netcdf4_reading(slot)) then
+            call netcdf4_files(slot)%hdf5%read_numeric_r64_box( &
+                netcdf4_files(slot)%variables(varid)%name, first(size(first):1:-1), &
+                number(size(number):1:-1), value, status)
+        else
+            call files(slot)%read_r64_box(varid, first(size(first):1:-1), &
+                number(size(number):1:-1), value, status)
+        end if
+    end subroutine read_r64_box
+
+    subroutine read_i32_box(slot, varid, first, number, value, status)
+        integer, intent(in) :: slot, varid
+        integer(int64), intent(in) :: first(:), number(:)
+        integer(int32), intent(out), contiguous :: value(:)
+        type(fortio_status_t), intent(inout) :: status
+        real(real64), allocatable :: numbers(:)
+
+        if (.not. netcdf4_reading(slot)) then
+            call files(slot)%read_i32_box(varid, first(size(first):1:-1), &
+                number(size(number):1:-1), value, status)
             return
         end if
-        allocate(source_shape(size(dimensions)))
-        do i = 1, size(dimensions)
-            source_shape(i) = int(dimensions(size(dimensions) - i + 1))
-        end do
-        call file%hdf5%read_numeric_r64_flat(file%variables(varid)%name, values, status)
-    end subroutine read_netcdf4_r64_flat
+        select case (netcdf4_files(slot)%variables(varid)%type_code)
+        case (NF90_FLOAT, NF90_DOUBLE)
+            allocate(numbers(size(value)))
+            call read_r64_box(slot, varid, first, number, numbers, status)
+            if (status%ok()) call convert_r64_to_i32(numbers, value, status)
+        case default
+            call netcdf4_files(slot)%hdf5%read_i32_box( &
+                netcdf4_files(slot)%variables(varid)%name, first(size(first):1:-1), &
+                number(size(number):1:-1), value, status)
+        end select
+    end subroutine read_i32_box
+
+    subroutine read_text(slot, varid, text, status)
+        integer, intent(in) :: slot, varid
+        character(len=:), allocatable, intent(out) :: text
+        type(fortio_status_t), intent(inout) :: status
+
+        if (netcdf4_reading(slot)) then
+            call read_netcdf4_text(netcdf4_files(slot), varid, text, status)
+        else
+            call files(slot)%read_text(varid, text, status)
+        end if
+    end subroutine read_text
+
+    !> Dimension lengths of a variable while reading, in Fortran order.
+    function lengths_of(slot, varid) result(lengths)
+        integer, intent(in) :: slot, varid
+        integer(int64), allocatable :: lengths(:)
+        type(fortio_status_t) :: status
+        logical :: is_group
+        integer :: type_class
+
+        if (netcdf4_reading(slot)) then
+            call netcdf4_files(slot)%hdf5%describe(netcdf4_files(slot)%variables(varid)%name, &
+                is_group, type_class, lengths, status)
+            lengths = lengths(size(lengths):1:-1)
+        else
+            lengths = files(slot)%variable_shape(varid)
+        end if
+    end function lengths_of
 
     subroutine read_netcdf4_text(file, varid, text, status)
         type(netcdf4_file_t), intent(inout) :: file
@@ -1515,33 +1294,6 @@ contains
         end if
         call file%hdf5%read_text_flat(file%variables(varid)%name, text, status)
     end subroutine read_netcdf4_text
-
-    subroutine convert_r64_array_to_i32(values, converted, status)
-        real(real64), intent(in) :: values(:)
-        integer(int32), intent(out) :: converted(:)
-        type(fortio_status_t), intent(inout) :: status
-        integer :: i
-
-        do i = 1, size(values)
-            call convert_r64_to_i32(values(i), converted(i), status)
-            if (.not. status%ok()) return
-        end do
-    end subroutine convert_r64_array_to_i32
-
-    subroutine convert_r64_to_i32(value, converted, status)
-        use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
-        real(real64), intent(in) :: value
-        integer(int32), intent(out) :: converted
-        type(fortio_status_t), intent(inout) :: status
-        real(real64), parameter :: minimum = real(-huge(0_int32) - 1_int32, real64)
-        real(real64), parameter :: maximum = real(huge(0_int32), real64)
-
-        if (.not. ieee_is_finite(value) .or. value < minimum .or. value > maximum) then
-            call status%set(FORTIO_ERANGE, "numeric value is outside integer range")
-            return
-        end if
-        converted = int(value, int32)
-    end subroutine convert_r64_to_i32
 
     integer function put_i32_scalar(group_ncid, varid, value) result(code)
         integer, intent(in) :: group_ncid, varid
@@ -1873,44 +1625,19 @@ contains
         type(netcdf4_file_t), intent(inout) :: file
         type(fortio_status_t), intent(inout) :: status
         type(hdf5_attribute_t), allocatable :: attributes(:)
-        integer :: maximum_dimension_id
 
         call status%clear()
-        allocate(file%groups(0), file%variables(0), file%global_attributes(0))
+        allocate(file%groups(0), file%variables(16), file%dimensions(16), &
+            file%global_attributes(0))
+        file%ndimensions = 0
+        file%nvariables = 0
         call file%hdf5%get_attributes("", attributes, status)
         if (.not. status%ok()) return
         call convert_netcdf4_attributes(attributes, file%global_attributes)
-        maximum_dimension_id = -1
-        call scan_netcdf4_dimension_ids(file, "", maximum_dimension_id, status)
-        if (.not. status%ok()) return
-        allocate(file%dimensions(maximum_dimension_id + 1))
         call load_netcdf4_group(file, "", status)
+        call resize_dimensions(file%dimensions, file%ndimensions, file%ndimensions)
+        call resize_variables(file%variables, file%nvariables, file%nvariables)
     end subroutine load_netcdf4_metadata
-
-    recursive subroutine scan_netcdf4_dimension_ids(file, path, maximum_dimension_id, status)
-        type(netcdf4_file_t), intent(inout) :: file
-        character(len=*), intent(in) :: path
-        integer, intent(inout) :: maximum_dimension_id
-        type(fortio_status_t), intent(inout) :: status
-        character(len=:), allocatable :: names(:)
-        logical, allocatable :: group_flags(:)
-        type(hdf5_attribute_t), allocatable :: attributes(:)
-        integer :: i
-
-        call file%hdf5%list_children(path, names, group_flags, status)
-        if (.not. status%ok()) return
-        do i = 1, size(names)
-            if (group_flags(i)) then
-                call scan_netcdf4_dimension_ids(file, child_path(path, names(i)), &
-                    maximum_dimension_id, status)
-            else
-                call file%hdf5%get_attributes(child_path(path, names(i)), attributes, status)
-                if (status%ok()) maximum_dimension_id = max(maximum_dimension_id, &
-                    netcdf4_coordinate_id(attributes, "_Netcdf4Dimid"))
-            end if
-            if (.not. status%ok()) return
-        end do
-    end subroutine scan_netcdf4_dimension_ids
 
     recursive subroutine load_netcdf4_group(file, path, status)
         type(netcdf4_file_t), intent(inout) :: file
@@ -1922,37 +1649,25 @@ contains
         type(classic_attribute_t), allocatable :: group_attributes(:)
         type(netcdf4_group_t), allocatable :: grown(:)
         integer(int64), allocatable :: dimensions(:)
-        logical :: is_group
+        logical :: is_group, signed
         integer :: i, j, dimension_id, type_class, element_size
 
         call file%hdf5%list_children(path, names, group_flags, status)
         if (.not. status%ok()) return
+        ! The variables of a group come before those of the groups in it.
         do i = 1, size(names)
+            if (group_flags(i)) cycle
             name = child_path(path, names(i))
-            if (group_flags(i)) then
-                allocate(grown(size(file%groups) + 1))
-                grown(:size(file%groups)) = file%groups
-                grown(size(grown))%path = name
-                call move_alloc(grown, file%groups)
-                ! Global attributes of a group are kept under the group path.
-                call file%hdf5%get_attributes(name, attributes, status)
-                if (.not. status%ok()) return
-                call convert_netcdf4_attributes(attributes, group_attributes)
-                do j = 1, size(group_attributes)
-                    group_attributes(j)%name = name//"/"//group_attributes(j)%name
-                end do
-                call append_attributes(file%global_attributes, group_attributes)
-                call load_netcdf4_group(file, name, status)
-                if (.not. status%ok()) return
-                cycle
-            end if
             call file%hdf5%get_attributes(name, attributes, status)
             if (.not. status%ok()) return
             dimension_id = netcdf4_coordinate_id(attributes, "_Netcdf4Dimid")
             call file%hdf5%describe(name, is_group, type_class, dimensions, status, &
-                element_size)
+                element_size, signed)
             if (.not. status%ok()) return
             if (dimension_id >= 0) then
+                file%ndimensions = max(file%ndimensions, dimension_id + 1)
+                if (dimension_id >= size(file%dimensions)) call resize_dimensions( &
+                    file%dimensions, size(file%dimensions), 2*(dimension_id + 1))
                 file%dimensions(dimension_id + 1)%name = name
                 if (size(dimensions) /= 1) then
                     call status%set(NF90_EINVAL, "NetCDF-4 dimension scale is not rank one")
@@ -1960,18 +1675,34 @@ contains
                 end if
                 file%dimensions(dimension_id + 1)%length = dimensions(1)
                 if (netcdf4_is_coordinate_variable(attributes, names(i))) then
-                    call append_netcdf4_variable(file, name, type_class, element_size, &
-                        attributes, status, dimension_id)
-                    if (.not. status%ok()) return
+                    call append_netcdf4_variable(file, name, type_class, element_size, signed, &
+                        attributes, dimension_id)
                 end if
             else
                 ! Plain HDF5 files opened through this interface may hold
                 ! datasets without a NetCDF type below the root; skip those.
-                if (len(path) > 0 .and. netcdf4_type_code(type_class, element_size) == 0) cycle
-                call append_netcdf4_variable(file, name, type_class, element_size, &
-                    attributes, status)
-                if (.not. status%ok()) return
+                if (len(path) > 0 .and. netcdf4_type_code(type_class, element_size, signed) == 0) cycle
+                call append_netcdf4_variable(file, name, type_class, element_size, signed, &
+                    attributes)
             end if
+        end do
+        do i = 1, size(names)
+            if (.not. group_flags(i)) cycle
+            name = child_path(path, names(i))
+            allocate(grown(size(file%groups) + 1))
+            grown(:size(file%groups)) = file%groups
+            grown(size(grown))%path = name
+            call move_alloc(grown, file%groups)
+            ! Global attributes of a group are kept under the group path.
+            call file%hdf5%get_attributes(name, attributes, status)
+            if (.not. status%ok()) return
+            call convert_netcdf4_attributes(attributes, group_attributes)
+            do j = 1, size(group_attributes)
+                group_attributes(j)%name = name//"/"//group_attributes(j)%name
+            end do
+            call append_attributes(file%global_attributes, group_attributes)
+            call load_netcdf4_group(file, name, status)
+            if (.not. status%ok()) return
         end do
     end subroutine load_netcdf4_group
 
@@ -2015,41 +1746,67 @@ contains
         end do
     end function netcdf4_is_coordinate_variable
 
-    subroutine append_netcdf4_variable(file, name, type_class, element_size, attributes, &
-            status, coordinate_dimension_id)
+    subroutine append_netcdf4_variable(file, name, type_class, element_size, signed, attributes, &
+            coordinate_dimension_id)
         type(netcdf4_file_t), intent(inout) :: file
         character(len=*), intent(in) :: name
         integer, intent(in) :: type_class, element_size
+        logical, intent(in) :: signed
         type(hdf5_attribute_t), intent(in) :: attributes(:)
-        type(fortio_status_t), intent(inout) :: status
         integer, intent(in), optional :: coordinate_dimension_id
-        type(classic_variable_t), allocatable :: temporary(:)
-        integer :: count, i
+        integer :: n, i
 
-        count = size(file%variables)
-        allocate(temporary(count + 1))
-        if (count > 0) temporary(:count) = file%variables
-        temporary(count + 1)%name = name
-        temporary(count + 1)%type_code = netcdf4_type_code(type_class, element_size)
-        if (temporary(count + 1)%type_code == 0) then
-            call status%set(NF90_ENOTSUPPORT, "NetCDF-4 variable datatype is not required")
-            return
-        end if
-        if (present(coordinate_dimension_id)) then
-            temporary(count + 1)%dimension_ids = [coordinate_dimension_id]
-        else
-            allocate(temporary(count + 1)%dimension_ids(0))
-            do i = 1, size(attributes)
-                if (attributes(i)%name /= "_Netcdf4Coordinates") cycle
-                if (.not. allocated(attributes(i)%values_i32)) cycle
-                temporary(count + 1)%dimension_ids = int(attributes(i)%values_i32)
-                exit
-            end do
-        end if
-        call convert_netcdf4_attributes(attributes, temporary(count + 1)%attributes)
-        temporary(count + 1)%attribute_count = size(temporary(count + 1)%attributes)
-        call move_alloc(temporary, file%variables)
+        n = file%nvariables + 1
+        if (n > size(file%variables)) call resize_variables(file%variables, n - 1, 2*n)
+        file%nvariables = n
+        associate (variable => file%variables(n))
+            variable%name = name
+            variable%type_code = netcdf4_type_code(type_class, element_size, signed)
+            if (present(coordinate_dimension_id)) then
+                variable%dimension_ids = [coordinate_dimension_id]
+            else
+                allocate(variable%dimension_ids(0))
+                do i = 1, size(attributes)
+                    if (attributes(i)%name /= "_Netcdf4Coordinates") cycle
+                    if (.not. allocated(attributes(i)%values_i32)) cycle
+                    variable%dimension_ids = int(attributes(i)%values_i32)
+                    exit
+                end do
+            end if
+            call convert_netcdf4_attributes(attributes, variable%attributes)
+            variable%attribute_count = size(variable%attributes)
+        end associate
     end subroutine append_netcdf4_variable
+
+    !> Move the first `used` elements to an array of `room` elements.
+    subroutine resize_variables(list, used, room)
+        type(classic_variable_t), allocatable, intent(inout) :: list(:)
+        integer, intent(in) :: used, room
+        type(classic_variable_t), allocatable :: moved(:)
+        integer :: i
+
+        if (room == size(list)) return
+        allocate(moved(room))
+        do i = 1, used
+            moved(i)%type_code = list(i)%type_code
+            moved(i)%attribute_count = list(i)%attribute_count
+            call move_alloc(list(i)%name, moved(i)%name)
+            call move_alloc(list(i)%dimension_ids, moved(i)%dimension_ids)
+            call move_alloc(list(i)%attributes, moved(i)%attributes)
+        end do
+        call move_alloc(moved, list)
+    end subroutine resize_variables
+
+    subroutine resize_dimensions(list, used, room)
+        type(classic_dimension_t), allocatable, intent(inout) :: list(:)
+        integer, intent(in) :: used, room
+        type(classic_dimension_t), allocatable :: moved(:)
+
+        if (room == size(list)) return
+        allocate(moved(room))
+        moved(:used) = list(:used)
+        call move_alloc(moved, list)
+    end subroutine resize_dimensions
 
     subroutine convert_netcdf4_attributes(source, destination)
         type(hdf5_attribute_t), intent(in) :: source(:)
@@ -2098,8 +1855,7 @@ contains
     subroutine convert_netcdf4_attribute(source, destination)
         type(hdf5_attribute_t), intent(in) :: source
         type(classic_attribute_t), intent(out) :: destination
-        integer(int64) :: bits
-        integer :: i
+        integer :: i, width
 
         destination%name = source%name
         if (allocated(source%value_text)) then
@@ -2109,62 +1865,48 @@ contains
             do i = 1, destination%element_count
                 destination%bytes(i) = int(iachar(source%value_text(i:i)), int8)
             end do
-        else if (allocated(source%values_i32)) then
-            destination%type_code = NF90_INT
-            destination%element_count = size(source%values_i32)
-            allocate(destination%bytes(4*destination%element_count))
-            do i = 1, destination%element_count
-                call encode_be_i32(source%values_i32(i), destination%bytes(4*i - 3:4*i))
-            end do
-        else if (allocated(source%values_i64)) then
-            destination%type_code = NF90_INT64
-            destination%element_count = size(source%values_i64)
-            allocate(destination%bytes(8*destination%element_count))
-            do i = 1, destination%element_count
-                call encode_be_i64(source%values_i64(i), destination%bytes(8*i - 7:8*i))
-            end do
-        else if (allocated(source%values_r64)) then
-            destination%type_code = NF90_DOUBLE
-            destination%element_count = size(source%values_r64)
-            allocate(destination%bytes(8*destination%element_count))
-            do i = 1, destination%element_count
-                bits = transfer(source%values_r64(i), bits)
-                call encode_be_i64(bits, destination%bytes(8*i - 7:8*i))
-            end do
+            return
+        end if
+        width = source%element%size
+        destination%type_code = netcdf4_type_code(source%element%class, width, &
+            source%element%signed)
+        if (destination%type_code == 0) return
+        destination%element_count = size(source%raw)/width
+        allocate(destination%bytes(size(source%raw)))
+        if (source%element%little_endian) then
+            call exchange(source%raw, width, destination%bytes)
+        else
+            destination%bytes = source%raw
         end if
     end subroutine convert_netcdf4_attribute
 
-    subroutine encode_be_i32(value, bytes)
-        integer(int32), intent(in) :: value
-        integer(int8), intent(out) :: bytes(4)
-        integer(int64) :: unsigned
-        integer :: i
-
-        unsigned = iand(int(value, int64), int(z'ffffffff', int64))
-        do i = 1, 4
-            bytes(i) = int(iand(ishft(unsigned, -8*(4 - i)), 255_int64), int8)
-        end do
-    end subroutine encode_be_i32
-
-    subroutine encode_be_i64(value, bytes)
-        integer(int64), intent(in) :: value
-        integer(int8), intent(out) :: bytes(8)
-        integer :: i
-
-        do i = 1, 8
-            bytes(i) = int(iand(ishft(value, -8*(8 - i)), 255_int64), int8)
-        end do
-    end subroutine encode_be_i64
-
-    pure integer function netcdf4_type_code(type_class, element_size) result(type_code)
+    !> 0 for an HDF5 type without a netCDF counterpart here.
+    pure integer function netcdf4_type_code(type_class, element_size, signed) result(type_code)
         integer, intent(in) :: type_class, element_size
+        logical, intent(in) :: signed
 
         type_code = 0
-        if (type_class == 0 .and. element_size == 4) type_code = NF90_INT
-        if (type_class == 1 .and. element_size == 4) type_code = NF90_FLOAT
-        if (type_class == 1 .and. element_size == 8) type_code = NF90_DOUBLE
-        ! NC_CHAR is a one-byte fixed-width HDF5 string
-        if (type_class == 3 .and. element_size == 1) type_code = NF90_CHAR
+        select case (type_class)
+        case (H5_INTEGER)
+            select case (element_size)
+            case (1)
+                type_code = merge(NF90_BYTE, NF90_UBYTE, signed)
+            case (2)
+                type_code = merge(NF90_SHORT, NF90_USHORT, signed)
+            case (4)
+                type_code = merge(NF90_INT, NF90_UINT, signed)
+            case (8)
+                type_code = merge(NF90_INT64, NF90_UINT64, signed)
+            end select
+        case (H5_FLOAT)
+            if (element_size == 4) type_code = NF90_FLOAT
+            if (element_size == 8) type_code = NF90_DOUBLE
+        case (H5_STRING)
+            ! NC_CHAR is a one-byte fixed-width HDF5 string
+            if (element_size == 1) type_code = NF90_CHAR
+        case (H5_VLEN)
+            type_code = NF90_STRING
+        end select
     end function netcdf4_type_code
 
     integer function netcdf4_variable_id(file, name) result(variable_id)
@@ -2224,64 +1966,31 @@ contains
         code = NF90_NOERR
     end function inquire_netcdf4_variable
 
-    subroutine resolve_slice(source_shape, destination_shape, start, count, first, last, &
-            status, map)
-        integer, intent(in) :: source_shape(:), destination_shape(:)
-        integer, intent(in), optional :: start(:), count(:), map(:)
-        integer, intent(out) :: first(:), last(:)
+    !> The box that nf90_get_var reads, with netcdf-fortran's defaults: start is one, count
+    !> is the shape of the destination and one in the dimensions after it.
+    subroutine resolve_box(slot, varid, extents, first, number, status, start, count, map)
+        integer, intent(in) :: slot, varid
+        integer(int64), intent(in) :: extents(:)
+        integer(int64), allocatable, intent(out) :: first(:), number(:)
         type(fortio_status_t), intent(inout) :: status
-        integer :: requested(size(source_shape))
-        integer :: i
+        integer, intent(in), optional :: start(:), count(:), map(:)
+        integer(int64), allocatable :: lengths(:)
+        integer :: rank, given
 
-        call status%clear()
-        if (size(source_shape) /= size(destination_shape)) then
-            call status%set(NF90_EINVAL, "destination rank does not match variable")
-            return
-        end if
-        first = 1
+        lengths = lengths_of(slot, varid)
+        rank = size(lengths)
+        allocate(first(rank), number(rank))
+        first = 0
+        number = 1
         if (present(start)) then
-            if (size(start) /= size(source_shape)) then
-                call status%set(NF90_EINVAL, "start rank does not match variable")
+            if (size(start) > rank) then
+                call status%set(NF90_EINVAL, "start has more dimensions than the variable")
                 return
             end if
-            first = start
-        end if
-        if (present(count)) then
-            if (size(count) /= size(source_shape)) then
-                call status%set(NF90_EINVAL, "count rank does not match variable")
-                return
-            end if
-            requested = count
-            if (present(map)) then
-                if (product(count) /= product(destination_shape)) then
-                    call status%set(NF90_EINVAL, &
-                        "mapped count does not match destination size")
-                    return
-                end if
-            else
-                if (any(count /= destination_shape)) then
-                    call status%set(NF90_EINVAL, "count does not match destination shape")
-                    return
-                end if
-            end if
-        else
-            requested = source_shape
-            if (present(map)) then
-                if (product(destination_shape) /= product(source_shape)) then
-                    call status%set(NF90_EINVAL, &
-                        "mapped destination size does not match variable")
-                    return
-                end if
-            else
-                if (any(destination_shape /= source_shape)) then
-                    call status%set(NF90_EINVAL, &
-                        "partial destination requires an explicit count")
-                    return
-                end if
-            end if
+            first(:size(start)) = int(start, int64) - 1
         end if
         if (present(map)) then
-            if (size(map) /= size(source_shape)) then
+            if (size(map) /= rank) then
                 call status%set(NF90_EINVAL, "map rank does not match variable")
                 return
             end if
@@ -2290,45 +1999,49 @@ contains
                 return
             end if
         end if
-        last = first + requested - 1
-        do i = 1, size(first)
-            if (first(i) < 1 .or. last(i) > source_shape(i)) then
-                call status%set(NF90_EINVAL, "requested hyperslab is outside the variable")
+        if (present(count)) then
+            if (size(count) > rank) then
+                call status%set(NF90_EINVAL, "count has more dimensions than the variable")
                 return
             end if
-        end do
-    end subroutine resolve_slice
+            number(:size(count)) = count
+        else
+            given = min(rank, size(extents))
+            number(:given) = extents(:given)
+        end if
+        if (any(first < 0 .or. number < 0 .or. first > lengths - number)) then
+            call status%set(NF90_EINVAL, "requested hyperslab is outside the variable")
+        else if (product(number) /= product(extents)) then
+            call status%set(NF90_EINVAL, "destination size does not match the hyperslab")
+        end if
+    end subroutine resolve_box
 
-    subroutine map_r64_values(source, counts, map, output_size, output, status)
+    !> Element i of the box goes to 1 + sum(map*index).
+    subroutine map_r64_values(source, counts, map, output, status)
         real(real64), intent(in) :: source(:)
-        integer, intent(in) :: counts(:), map(:), output_size
-        real(real64), allocatable, intent(out) :: output(:)
+        integer(int64), intent(in) :: counts(:)
+        integer, intent(in) :: map(:)
+        real(real64), intent(inout) :: output(:)
         type(fortio_status_t), intent(inout) :: status
-        integer :: coordinate, dimension, linear, output_index, remaining
+        integer(int64) :: index(size(counts)), position, i
+        integer :: k
 
-        call status%clear()
-        if (size(counts) /= size(map)) then
-            call status%set(NF90_EINVAL, "map rank does not match count")
+        if (size(source) == 0) return
+        if (1 + sum((counts - 1)*map) > size(output)) then
+            call status%set(NF90_EINVAL, "map addresses outside destination")
             return
         end if
-        if (product(counts) /= size(source)) then
-            call status%set(NF90_EINVAL, "mapped source size does not match count")
-            return
-        end if
-        allocate(output(output_size), source=0.0_real64)
-        do linear = 1, size(source)
-            remaining = linear - 1
-            output_index = 1
-            do dimension = 1, size(counts)
-                coordinate = mod(remaining, counts(dimension))
-                remaining = remaining/counts(dimension)
-                output_index = output_index + coordinate*map(dimension)
+        index = 0
+        position = 1
+        do i = 1, size(source, kind=int64)
+            output(position) = source(i)
+            do k = 1, size(counts)
+                index(k) = index(k) + 1
+                position = position + map(k)
+                if (index(k) < counts(k)) exit
+                position = position - counts(k)*map(k)
+                index(k) = 0
             end do
-            if (output_index < 1 .or. output_index > output_size) then
-                call status%set(NF90_EINVAL, "map addresses outside destination")
-                return
-            end if
-            output(output_index) = source(linear)
         end do
     end subroutine map_r64_values
 
@@ -2416,104 +2129,22 @@ contains
         end do
     end function same_attribute_name
 
-    integer function attribute_type(ncid, varid, attribute_id) result(type_code)
+    function attribute_at(ncid, varid, attribute_id) result(attribute)
         integer, intent(in) :: ncid, varid, attribute_id
+        type(classic_attribute_t), pointer :: attribute
 
         if (netcdf4_reading(ncid)) then
             if (varid == NF90_GLOBAL) then
-                type_code = netcdf4_files(ncid)%global_attributes(attribute_id)%type_code
+                attribute => netcdf4_files(ncid)%global_attributes(attribute_id)
             else
-                type_code = netcdf4_files(ncid)%variables(varid)%attributes(attribute_id)%type_code
+                attribute => netcdf4_files(ncid)%variables(varid)%attributes(attribute_id)
             end if
         else if (varid == NF90_GLOBAL) then
-            type_code = files(ncid)%global_attributes(attribute_id)%type_code
+            attribute => files(ncid)%global_attributes(attribute_id)
         else
-            type_code = files(ncid)%variables(varid)%attributes(attribute_id)%type_code
+            attribute => files(ncid)%variables(varid)%attributes(attribute_id)
         end if
-    end function attribute_type
-
-    integer function attribute_length(ncid, varid, attribute_id) result(element_count)
-        integer, intent(in) :: ncid, varid, attribute_id
-
-        if (netcdf4_reading(ncid)) then
-            if (varid == NF90_GLOBAL) then
-                element_count = &
-                    netcdf4_files(ncid)%global_attributes(attribute_id)%element_count
-            else
-                element_count = &
-                    netcdf4_files(ncid)%variables(varid)%attributes(attribute_id)%element_count
-            end if
-        else if (varid == NF90_GLOBAL) then
-            element_count = files(ncid)%global_attributes(attribute_id)%element_count
-        else
-            element_count = files(ncid)%variables(varid)%attributes(attribute_id)%element_count
-        end if
-    end function attribute_length
-
-    integer function attribute_byte(ncid, varid, attribute_id, position) result(value)
-        integer, intent(in) :: ncid, varid, attribute_id, position
-
-        if (netcdf4_reading(ncid)) then
-            if (varid == NF90_GLOBAL) then
-                value = iand(int( &
-                    netcdf4_files(ncid)%global_attributes(attribute_id)%bytes(position)), 255)
-            else
-                value = iand(int(netcdf4_files(ncid)%variables(varid)% &
-                    attributes(attribute_id)%bytes(position)), 255)
-            end if
-        else if (varid == NF90_GLOBAL) then
-            value = iand(int(files(ncid)%global_attributes(attribute_id)%bytes(position)), 255)
-        else
-            value = iand(int(files(ncid)%variables(varid)%attributes(attribute_id)%bytes(position)), 255)
-        end if
-    end function attribute_byte
-
-    integer(int32) function decode_attribute_i32(ncid, varid, attribute_id, element, &
-            width) result(value)
-        integer, intent(in) :: ncid, varid, attribute_id, element, width
-        integer(int8) :: bytes4(4)
-        integer :: i, offset
-
-        bytes4 = 0_int8
-        offset = width*(element - 1)
-        do i = 1, width
-            bytes4(4 - width + i) = int(attribute_byte(ncid, varid, attribute_id, &
-                offset + i), int8)
-        end do
-        value = decode_be_i32(bytes4)
-        if (width == 2 .and. value >= 32768) value = value - 65536
-        if (width == 1 .and. value >= 128) value = value - 256
-    end function decode_attribute_i32
-
-    integer(int64) function decode_attribute_i64(ncid, varid, attribute_id, element) &
-            result(value)
-        integer, intent(in) :: ncid, varid, attribute_id, element
-        integer(int8) :: bytes8(8)
-        integer :: i
-
-        do i = 1, 8
-            bytes8(i) = int(attribute_byte(ncid, varid, attribute_id, &
-                8*(element - 1) + i), int8)
-        end do
-        value = decode_be_i64(bytes8)
-    end function decode_attribute_i64
-
-    pure integer function type_width_compat(type_code) result(width)
-        integer, intent(in) :: type_code
-
-        select case (type_code)
-        case (NF90_BYTE, NF90_CHAR)
-            width = 1
-        case (NF90_SHORT)
-            width = 2
-        case (NF90_INT, NF90_FLOAT)
-            width = 4
-        case (NF90_DOUBLE)
-            width = 8
-        case default
-            width = 0
-        end select
-    end function type_width_compat
+    end function attribute_at
 
     integer function finish_status(status)
         type(fortio_status_t), intent(in) :: status

@@ -16,7 +16,7 @@ module fortio_h5write
     use fortio_bytes, only: byte_writer_t
     use fortio_checksum, only: lookup3_checksum
     use fortio_compression, only: compress_zlib
-    use fortio_deflate, only: shuffle_bytes
+    use fortio_shuffle, only: shuffle
     implicit none
     private
 
@@ -484,13 +484,14 @@ contains
         n = product(grid)
         allocate (addresses(n), sizes(n), at(r))
         allocate (buffer(product(o%chunk) * o%element_size))
+        allocate (shuffled, mold=buffer)
         do k = 0, n - 1
             call chunk_origin(k, grid, at)
             call gather(at * o%chunk)
             if (o%deflate == 0) then
                 packed = buffer
             else if (o%shuffle) then
-                call shuffle_bytes(buffer, int(o%element_size), shuffled)
+                call shuffle(buffer, int(o%element_size), shuffled)
                 call compress_zlib(shuffled, packed, status, level=o%deflate)
             else
                 call compress_zlib(buffer, packed, status, level=o%deflate)

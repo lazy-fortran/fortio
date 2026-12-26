@@ -12,13 +12,15 @@ module fortio_h5read
     use, intrinsic :: iso_c_binding, only: c_ptr, c_int, c_int64_t, c_associated, c_null_ptr, &
         c_f_pointer, c_null_char, c_loc
     use, intrinsic :: iso_fortran_env, only: int8, int16, int32, int64, real32, real64
+    use fortio_box, only: copy_box
+    use fortio_byte_order, only: exchange, native_order
+    use fortio_chunks, only: chunk_list_t, read_chunks, CHUNK_OK, CHUNK_OUTSIDE, &
+        CHUNK_DAMAGED, CHUNK_CHECKSUM
     use fortio_status, only: fortio_status_t, FORTIO_EFORMAT, FORTIO_EIO, FORTIO_ENOTFOUND, &
-        FORTIO_ENOTSUP, FORTIO_ETYPE, FORTIO_ESTATE
+        FORTIO_ENOTSUP, FORTIO_ERANGE, FORTIO_ETYPE
     use fortio_string, only: string_t, string, append, assignment(=), operator(//), &
         operator(==), len
     use fortio_posix, only: posix_open_read, posix_close, mapped_open, mapped_close, mapped_view
-    use fortio_compression, only: decompress_zlib
-    use fortio_deflate, only: unshuffle_bytes
     implicit none
     private
 
@@ -28,6 +30,9 @@ module fortio_h5read
         H5_VLEN = 9, H5_ARRAY = 10
 
     integer(int64), parameter :: UNDEFINED = -1_int64
+
+    !> Layout of a dataset whose elements are in other files.
+    integer, parameter :: LAYOUT_EXTERNAL = -2
 
     !> Element type without its members. The members and the base of a datatype
     !> carry only this part, because nvfortran rejects recursive allocatable types.
@@ -40,6 +45,8 @@ module fortio_h5read
         integer :: padding = 0
         !> True for a variable-length string (class H5_VLEN).
         logical :: vlen_string = .false.
+        !> False for an integer with padding bits.
+        logical :: full_width = .true.
     end type h5_element_type_t
 
     type, extends(h5_element_type_t), public :: h5_type_t
@@ -65,17 +72,17 @@ module fortio_h5read
         integer :: count = 0
     end type object_t
 
-    type :: chunk_ref_t
-        integer(int64) :: address = UNDEFINED
-        integer(int64) :: size = 0
-        integer :: mask = 0
-        integer(int64), allocatable :: offset(:)
-    end type chunk_ref_t
-
+    !> Links of a group. The names lie one after the other in `pool`, name i at
+    !> first(i):first(i + 1) - 1. `slots` is a hash table of link numbers, 0 if free.
     type :: group_cache_t
         integer(int64) :: address = UNDEFINED
-        type(string_t), allocatable :: names(:)
+        integer :: count = 0
+        character(len=:), allocatable :: pool
+        integer(int64), allocatable :: first(:)
         integer(int64), allocatable :: targets(:)
+        !> Creation order of the links, -1 if the file does not track it.
+        integer(int64), allocatable :: created(:)
+        integer, allocatable :: slots(:)
     end type group_cache_t
 
     type :: attribute_t
@@ -102,6 +109,8 @@ module fortio_h5read
         integer :: single_mask = 0
         integer, allocatable :: filters(:)
         integer(int8), allocatable :: fill(:)
+        !> Read from the chunk index when the first data are.
+        type(chunk_list_t), allocatable :: chunks
     end type dataset_t
 
     type, public :: h5_reader_t
@@ -115,9 +124,14 @@ module fortio_h5read
         integer(int64) :: base = 0
         integer(int64) :: root = UNDEFINED
         logical :: bad = .false.
+        integer :: error_code = FORTIO_EFORMAT
         type(string_t) :: error
         type(group_cache_t), allocatable :: groups(:)
         integer :: ngroups = 0
+        !> The object used last and, if it is a dataset, its description.
+        integer(int64) :: selected = UNDEFINED
+        logical :: selected_dataset = .false.
+        type(dataset_t) :: data
         integer(int64) :: gheap_address = UNDEFINED
         integer(int64), allocatable :: gheap_index(:), gheap_offset(:), gheap_size(:)
     contains
@@ -129,6 +143,10 @@ module fortio_h5read
         procedure :: shape => reader_shape
         procedure :: datatype => reader_datatype
         procedure :: read_raw => reader_read_raw
+        procedure :: inspect => reader_inspect
+        procedure :: read_real64_box => reader_read_real64_box
+        procedure :: read_int32_box => reader_read_int32_box
+        procedure :: read_bytes => reader_read_bytes
         procedure :: attribute_names => reader_attribute_names
         procedure :: has_attribute => reader_has_attribute
         procedure :: attribute_shape => reader_attribute_shape
@@ -158,8 +176,10 @@ module fortio_h5read
         procedure, private :: parse_type
         procedure, private :: parse_space
         procedure, private :: shared_target
+        procedure, private :: select
         procedure, private :: dataset
         procedure, private :: gather_chunks
+        procedure, private :: read_box
         procedure, private :: attributes
         procedure, private :: parse_attribute
         procedure, private :: fheap_object
@@ -168,18 +188,22 @@ module fortio_h5read
         procedure, private :: finish
     end type h5_reader_t
 
-    public :: decode_real64, decode_int64, decode_strings
+    public :: convert_real64, decode_real64, decode_int64, decode_strings
 
 contains
 
     ! ------------------------------------------------------------------ errors and bytes
 
-    subroutine fail(this, message)
+    subroutine fail(this, message, code)
         class(h5_reader_t), intent(inout) :: this
         character(len=*), intent(in) :: message
+        !> FORTIO_EFORMAT if absent.
+        integer, intent(in), optional :: code
 
         if (this%bad) return
         this%bad = .true.
+        this%error_code = FORTIO_EFORMAT
+        if (present(code)) this%error_code = code
         this%error = message
     end subroutine fail
 
@@ -190,7 +214,7 @@ contains
 
         finish = .not. this%bad
         if (this%bad) then
-            call status%set(FORTIO_EFORMAT, this%error%str())
+            call status%set(this%error_code, this%error%str())
             this%bad = .false.
         else
             call status%clear()
@@ -370,6 +394,7 @@ contains
         this%ngroups = 0
         if (allocated(this%groups)) deallocate (this%groups)
         this%gheap_address = UNDEFINED
+        this%selected = UNDEFINED
         this%bad = .false.
         call status%clear()
     end subroutine reader_close
@@ -528,7 +553,8 @@ contains
         else if (stype == 2 .or. version == 2) then
             a = this%u(msg%address + 2, this%offset_size)
         else
-            call this%fail("messages in the shared-message heap are not supported")
+            call this%fail("messages in the shared-message heap are not supported", &
+                FORTIO_ENOTSUP)
             return
         end if
         other = this%parse_object(a)
@@ -542,12 +568,11 @@ contains
 
     ! ------------------------------------------------------------------ groups and links
 
-    !> Names and object addresses of the links in the group at `address`.
-    subroutine links(this, address, names, targets)
+    !> Number in this%groups of the group at `address`, 0 after a failure.
+    integer function links(this, address)
         class(h5_reader_t), intent(inout) :: this
         integer(int64), intent(in) :: address
-        type(string_t), allocatable, intent(out) :: names(:)
-        integer(int64), allocatable, intent(out) :: targets(:)
+        type(group_cache_t) :: group
         type(object_t) :: obj
         type(message_t), allocatable :: found(:)
         type(group_cache_t), allocatable :: grown(:)
@@ -557,12 +582,15 @@ contains
 
         do i = 1, this%ngroups
             if (this%groups(i)%address == address) then
-                names = this%groups(i)%names
-                targets = this%groups(i)%targets
+                links = i
                 return
             end if
         end do
-        allocate (names(0), targets(0))
+        links = 0
+        group%address = address
+        allocate (character(len=1024) :: group%pool)
+        allocate (group%first(65), group%targets(64), group%created(64))
+        group%first(1) = 1
         obj = this%parse_object(address)
         found = this%object_messages(obj, 17)
         if (size(found) > 0) call symbol_table(this%u(found(1)%address, this%offset_size), &
@@ -588,6 +616,7 @@ contains
             end if
         end if
         if (this%bad) return
+        call index_names(group)
         if (.not. allocated(this%groups)) allocate (this%groups(8))
         if (this%ngroups == size(this%groups)) then
             allocate (grown(2 * this%ngroups))
@@ -595,25 +624,52 @@ contains
             call move_alloc(grown, this%groups)
         end if
         this%ngroups = this%ngroups + 1
-        this%groups(this%ngroups)%address = address
-        this%groups(this%ngroups)%names = names
-        this%groups(this%ngroups)%targets = targets
+        this%groups(this%ngroups) = group
+        links = this%ngroups
 
     contains
 
-        subroutine push(name, target_address)
-            type(string_t), intent(in) :: name
-            integer(int64), intent(in) :: target_address
+        !> Append a link whose name has `length` bytes at file offset `a`.
+        subroutine push(a, length, target_address, created)
+            integer(int64), intent(in) :: a, length, target_address, created
+            integer(int64), allocatable :: grown(:)
+            integer(int64) :: at, i
+            integer :: n
 
-            call append(names, name)
-            targets = [targets, target_address]
+            if (a < 0 .or. length < 0 .or. a + length > this%length) then
+                call this%fail("HDF5 link name points outside the file")
+                return
+            end if
+            n = group%count + 1
+            if (n > size(group%targets)) then
+                allocate (grown(2 * n))
+                grown(:n - 1) = group%targets(:n - 1)
+                call move_alloc(grown, group%targets)
+                allocate (grown(2 * n))
+                grown(:n - 1) = group%created(:n - 1)
+                call move_alloc(grown, group%created)
+                allocate (grown(2 * n + 1))
+                grown(:n) = group%first(:n)
+                call move_alloc(grown, group%first)
+            end if
+            at = group%first(n)
+            if (at + length - 1 > len(group%pool)) then
+                ! nvfortran 26.11 keeps the old length of a component after move_alloc.
+                group%pool = group%pool // repeat(" ", int(at + length))
+            end if
+            do i = 0, length - 1
+                group%pool(at + i:at + i) = achar(iand(int(this%m(a + i)), 255))
+            end do
+            group%first(n + 1) = at + length
+            group%targets(n) = target_address
+            group%created(n) = created
+            group%count = n
         end subroutine push
 
         subroutine link_message(a)
             integer(int64), intent(in) :: a
-            integer(int64) :: p, nlen
+            integer(int64) :: p, nlen, created
             integer :: flags, ltype, width
-            character(len=:), allocatable :: name
 
             flags = int(this%u(a + 1, 1))
             p = a + 2
@@ -622,16 +678,18 @@ contains
                 ltype = int(this%u(p, 1))
                 p = p + 1
             end if
-            if (btest(flags, 2)) p = p + 8
+            created = -1
+            if (btest(flags, 2)) then
+                created = this%u(p, 8)
+                p = p + 8
+            end if
             if (btest(flags, 4)) p = p + 1
             width = 2**iand(flags, 3)
             nlen = this%u(p, width)
             p = p + width
-            name = text_of(this%bytes(p, nlen))
-            p = p + nlen
-            if (ltype == 0) call push(string(name), this%u(p, this%offset_size))
+            if (ltype == 0) call push(p, nlen, &
+                this%u(p + nlen, this%offset_size), created)
         end subroutine link_message
-
 
         recursive subroutine symbol_table(btree_address, heap_address)
             integer(int64), intent(in) :: btree_address, heap_address
@@ -665,54 +723,110 @@ contains
                 do j = 0, nsym - 1
                     entry = this%base + child + 8 + j * (2 * this%offset_size + 24)
                     name_offset = this%u(entry, this%offset_size)
-                    call push(string(c_string(this%base + data_segment + name_offset)), &
-                        this%u(entry + this%offset_size, this%offset_size))
+                    name_offset = this%base + data_segment + name_offset
+                    call push(name_offset, c_length(name_offset), &
+                        this%u(entry + this%offset_size, this%offset_size), -1_int64)
                 end do
             end do
         end subroutine group_node
 
-        function c_string(a) result(text)
+        !> Bytes before the next zero byte.
+        integer(int64) function c_length(a)
             integer(int64), intent(in) :: a
-            character(len=:), allocatable :: text
-            integer(int64) :: e
 
-            e = a
-            do while (e < this%length)
-                if (this%m(e) == 0_int8) exit
-                e = e + 1
+            c_length = 0
+            do while (a + c_length < this%length)
+                if (this%m(a + c_length) == 0_int8) exit
+                c_length = c_length + 1
             end do
-            text = text_of(this%bytes(a, e - a))
-        end function c_string
+        end function c_length
 
-    end subroutine links
+    end function links
+
+    subroutine index_names(group)
+        type(group_cache_t), intent(inout) :: group
+        integer :: i, slot
+
+        slot = 8
+        do while (slot < 2 * group%count)
+            slot = 2 * slot
+        end do
+        allocate (group%slots(0:slot - 1), source=0)
+        do i = 1, group%count
+            slot = iand(hash(link_name(group, i)), size(group%slots) - 1)
+            do while (group%slots(slot) /= 0)
+                slot = iand(slot + 1, size(group%slots) - 1)
+            end do
+            group%slots(slot) = i
+        end do
+    end subroutine index_names
+
+    pure function link_name(group, i) result(name)
+        type(group_cache_t), intent(in) :: group
+        integer, intent(in) :: i
+        character(len=group%first(i + 1) - group%first(i)) :: name
+
+        name = group%pool(group%first(i):group%first(i + 1) - 1)
+    end function link_name
+
+    pure integer function hash(name)
+        character(len=*), intent(in) :: name
+        integer(int64) :: h
+        integer :: i
+
+        h = 5381_int64
+        do i = 1, len(name)
+            h = iand(33_int64 * h + iachar(name(i:i)), int(z'7fffffff', int64))
+        end do
+        hash = int(h)
+    end function hash
+
+    !> Target address of the link `name`, or UNDEFINED.
+    pure integer(int64) function link_target(group, name)
+        type(group_cache_t), intent(in) :: group
+        character(len=*), intent(in) :: name
+        integer :: slot, i
+
+        link_target = UNDEFINED
+        slot = iand(hash(name), size(group%slots) - 1)
+        do
+            i = group%slots(slot)
+            if (i == 0) return
+            if (group%first(i + 1) - group%first(i) == len(name)) then
+                if (group%pool(group%first(i):group%first(i + 1) - 1) == name) then
+                    link_target = group%targets(i)
+                    return
+                end if
+            end if
+            slot = iand(slot + 1, size(group%slots) - 1)
+        end do
+    end function link_target
 
     !> Object address of `path`, or UNDEFINED.
     integer(int64) function resolve(this, path)
         class(h5_reader_t), intent(inout) :: this
         character(len=*), intent(in) :: path
-        type(string_t) :: p
-        type(string_t), allocatable :: parts(:), names(:)
-        integer(int64), allocatable :: targets(:)
-        integer :: i, j
+        integer :: first, last, group
 
         resolve = this%root
-        p = path
-        parts = p%split("/")
-        do i = 1, size(parts)
-            if (parts(i) == "" .or. parts(i) == ".") cycle
-            call this%links(resolve, names, targets)
-            if (this%bad) then
-                resolve = UNDEFINED
-                return
+        first = 1
+        do while (first <= len(path))
+            last = index(path(first:), "/")
+            if (last == 0) then
+                last = len(path)
+            else
+                last = first + last - 2
             end if
-            do j = 1, size(names)
-                if (names(j) == parts(i)) exit
-            end do
-            if (j > size(names)) then
-                resolve = UNDEFINED
-                return
+            if (last >= first .and. path(first:last) /= ".") then
+                group = this%links(resolve)
+                if (group == 0) then
+                    resolve = UNDEFINED
+                    return
+                end if
+                resolve = link_target(this%groups(group), path(first:last))
+                if (resolve == UNDEFINED) return
             end if
-            resolve = targets(j)
+            first = last + 2
         end do
     end function resolve
 
@@ -737,10 +851,12 @@ contains
         case (H5_INTEGER, H5_BITFIELD)
             t%little_endian = .not. btest(bits, 0)
             t%signed = btest(bits, 3)
+            t%full_width = this%u(p, 2) == 0 .and. this%u(p + 2, 2) == 8 * t%size
             p = p + 4
         case (H5_FLOAT)
             t%little_endian = .not. btest(bits, 0)
-            if (btest(bits, 6)) call this%fail("VAX floating point is not supported")
+            if (btest(bits, 6)) call this%fail("VAX floating point is not supported", &
+                FORTIO_ENOTSUP)
             p = p + 12
         case (H5_TIME)
             p = p + 2
@@ -782,6 +898,7 @@ contains
             ! The values are stored as the integer base type.
             t%little_endian = child%little_endian
             t%signed = child%signed
+            t%full_width = child%full_width
             p = p + sub
             do i = 1, n
                 nlen = len(name_at(p)) + 1
@@ -898,17 +1015,34 @@ contains
 
     ! ------------------------------------------------------------------ datasets
 
-    function dataset(this, address) result(d)
+    !> Make the object at `address` the selected one.
+    subroutine select(this, address)
         class(h5_reader_t), intent(inout) :: this
         integer(int64), intent(in) :: address
-        type(dataset_t) :: d
         type(object_t) :: obj
+        type(dataset_t) :: d
+
+        if (this%selected == address) return
+        this%selected = UNDEFINED
+        obj = this%parse_object(address)
+        if (this%bad) return
+        this%selected_dataset = &
+            any(obj%messages(:obj%count)%kind == 1)
+        if (this%selected_dataset) d = this%dataset(obj)
+        if (this%bad) return
+        this%data = d
+        this%selected = address
+    end subroutine select
+
+    function dataset(this, obj) result(d)
+        class(h5_reader_t), intent(inout) :: this
+        type(object_t), intent(in) :: obj
+        type(dataset_t) :: d
         type(message_t), allocatable :: found(:)
         type(message_t) :: msg
         integer(int64) :: a, p
         integer :: version, rank, i, nfilters, id, nvalues, namelen, flags, width
 
-        obj = this%parse_object(address)
         found = this%object_messages(obj, 1)
         if (size(found) == 0) then
             call this%fail("object is not a dataset")
@@ -948,9 +1082,6 @@ contains
                 p = p + 4 * nvalues
                 if (version == 1 .and. mod(nvalues, 2) == 1) p = p + 4
                 d%filters = [d%filters, id]
-                if (id /= 1 .and. id /= 2 .and. id /= 3 .and. .not. btest(flags, 0)) then
-                    call this%fail("HDF5 filter is not supported")
-                end if
             end do
         end if
         allocate (d%fill(0))
@@ -974,6 +1105,10 @@ contains
         found = this%object_messages(obj, 8)
         if (size(found) == 0) then
             call this%fail("dataset without a layout")
+            return
+        end if
+        if (size(this%object_messages(obj, 7)) > 0) then
+            d%layout_class = LAYOUT_EXTERNAL
             return
         end if
         a = found(1)%address
@@ -1050,17 +1185,13 @@ contains
                 end select
                 d%address = this%u(p, this%offset_size)
             end if
-        case default
-            call this%fail("virtual HDF5 datasets are not supported")
         end select
     end function dataset
 
     !> All allocated chunks with their element offsets.
-    subroutine gather_chunks(this, d, chunks, nchunks)
+    subroutine gather_chunks(this)
         class(h5_reader_t), intent(inout) :: this
-        type(dataset_t), intent(in) :: d
-        type(chunk_ref_t), allocatable, intent(out) :: chunks(:)
-        integer, intent(out) :: nchunks
+        type(chunk_list_t) :: chunks
         integer :: rank, i, record_size, nrec, size_bytes
         integer(int64) :: nchunk_total, k, chunk_bytes
         integer(int64), allocatable :: grid(:)
@@ -1072,40 +1203,41 @@ contains
         integer :: entry_size, page_bits, off_bytes
         logical :: filtered
 
-        rank = size(d%chunk)
-        allocate (chunks(16))
-        nchunks = 0
-        if (d%address == UNDEFINED) return
+        rank = size(this%data%chunk)
+        if (this%data%address == UNDEFINED) then
+            this%data%chunks = chunks
+            return
+        end if
         allocate (grid(rank))
         do i = 1, rank
             ! fixed and implicit indexes number chunks over the maximum dimensions
-            if (d%maxdims(i) == UNDEFINED) then
-                grid(i) = (d%dims(i) + d%chunk(i) - 1) / d%chunk(i)
+            if (this%data%maxdims(i) == UNDEFINED) then
+                grid(i) = (this%data%dims(i) + this%data%chunk(i) - 1) / this%data%chunk(i)
             else
-                grid(i) = (d%maxdims(i) + d%chunk(i) - 1) / d%chunk(i)
+                grid(i) = (this%data%maxdims(i) + this%data%chunk(i) - 1) / this%data%chunk(i)
             end if
         end do
-        chunk_bytes = product(d%chunk) * d%type%size
-        select case (d%index_type)
+        chunk_bytes = product(this%data%chunk) * this%data%type%size
+        select case (this%data%index_type)
         case (0)
-            call v1_node(d%address)
+            call v1_node(this%data%address)
         case (1)
-            if (btest(d%layout_flags, 1)) then
-                call add(d%address, d%single_size, d%single_mask, [(0_int64, i=1, rank)])
+            if (btest(this%data%layout_flags, 1)) then
+                call add(this%data%address, this%data%single_size, this%data%single_mask, [(0_int64, i=1, rank)])
             else
-                call add(d%address, chunk_bytes, 0, [(0_int64, i=1, rank)])
+                call add(this%data%address, chunk_bytes, 0, [(0_int64, i=1, rank)])
             end if
         case (2)
             nchunk_total = product(grid)
             do k = 0, nchunk_total - 1
-                call add(d%address + k * chunk_bytes, chunk_bytes, 0, scaled(k, grid) * d%chunk)
+                call add(this%data%address + k * chunk_bytes, chunk_bytes, 0, scaled(k, grid) * this%data%chunk)
             end do
         case (3)
-            call fixed_array(d%address)
+            call fixed_array(this%data%address)
         case (4)
-            call extensible_array(d%address)
+            call extensible_array(this%data%address)
         case (5)
-            call this%bt2_records(d%address, records, record_size, nrec)
+            call this%bt2_records(this%data%address, records, record_size, nrec)
             size_bytes = record_size - this%offset_size - 8 * rank
             if (size_bytes > 0) size_bytes = size_bytes - 4
             do k = 1, nrec
@@ -1114,6 +1246,7 @@ contains
         case default
             call this%fail("unknown chunk index type")
         end select
+        this%data%chunks = chunks
 
     contains
 
@@ -1121,19 +1254,9 @@ contains
             integer(int64), intent(in) :: address, nbytes
             integer, intent(in) :: mask
             integer(int64), intent(in) :: offset(:)
-            type(chunk_ref_t), allocatable :: grown(:)
 
             if (address == UNDEFINED .or. address == 0) return
-            if (nchunks == size(chunks)) then
-                allocate (grown(2 * nchunks))
-                grown(1:nchunks) = chunks(1:nchunks)
-                call move_alloc(grown, chunks)
-            end if
-            nchunks = nchunks + 1
-            chunks(nchunks)%address = address
-            chunks(nchunks)%size = nbytes
-            chunks(nchunks)%mask = mask
-            chunks(nchunks)%offset = offset
+            call chunks%add(this%base + address, nbytes, mask, offset)
         end subroutine add
 
         !> Chunk grid coordinates of linear index `k`, last dimension fastest.
@@ -1203,7 +1326,7 @@ contains
             else
                 cfile = c
             end if
-            call add(address, nbytes, mask, cfile * d%chunk)
+            call add(address, nbytes, mask, cfile * this%data%chunk)
         end subroutine entry
 
         subroutine fixed_array(header)
@@ -1234,7 +1357,7 @@ contains
             p = block + prefix + (npages + 7) / 8 + 4
             do pg = 0, npages - 1
                 do k = pg * page_entries, min(nentries, (pg + 1) * page_entries) - 1
-                    if (.not. btest(this%u(block + prefix + pg / 8, 1), int(7 - mod(pg, 8)))) exit
+                    if (.not. btest(this%u(block + prefix + pg / 8, 1), int(7 - mod(pg, 8_int64)))) exit
                     call entry(p + (k - pg * page_entries) * entry_size, entry_size, filtered, &
                         k, grid)
                 end do
@@ -1265,7 +1388,7 @@ contains
             ! the index counts chunks with the unlimited dimension moved to the front
             unlim = 1
             do jj = 1, rank
-                if (d%maxdims(jj) == UNDEFINED) unlim = jj
+                if (this%data%maxdims(jj) == UNDEFINED) unlim = jj
             end do
             allocate (order(rank), counts(rank))
             order(1) = unlim
@@ -1371,7 +1494,7 @@ contains
                 q = q + size_len + 4
             end if
             do j = 1, rank
-                offset(j) = this%u(q, 8) * d%chunk(j)
+                offset(j) = this%u(q, 8) * this%data%chunk(j)
                 q = q + 8
             end do
             call add(address, nbytes, mask, offset)
@@ -1379,171 +1502,90 @@ contains
 
     end subroutine gather_chunks
 
-    !> Element bytes of a dataset in file order, missing storage filled.
-    !> Raw bytes of dataset `d` in file element order. A dataset stored as one chunk
-    !> that covers it is decoded in place, without a second copy of the data.
-    subroutine read_dataset(this, d, out)
-        class(h5_reader_t), intent(inout) :: this
+    !> Bytes of all elements of a dataset.
+    integer(int64) function dataset_bytes(d)
         type(dataset_t), intent(in) :: d
-        integer(int8), allocatable, intent(out) :: out(:)
-        integer(int64) :: nelem, nbytes, i, esize
-        type(chunk_ref_t), allocatable :: chunks(:)
-        integer :: nchunks, k
-        integer(int8), allocatable :: raw(:)
 
-        esize = d%type%size
-        nelem = product(d%dims)
-        if (size(d%dims) > 0) then
-            if (d%dims(1) < 0) nelem = 0
-        end if
-        nbytes = nelem * esize
-        if (nbytes > 0 .and. d%layout_class == 2) then
-            call this%gather_chunks(d, chunks, nchunks)
-            if (this%bad) return
-            if (nchunks == 1 .and. size(d%chunk) == size(d%dims)) then
-                if (all(d%chunk == d%dims) .and. all(chunks(1)%offset == 0)) then
-                    call chunk_bytes(chunks(1), raw)
-                    if (this%bad) return
-                    if (size(raw, kind=int64) == nbytes) then
-                        call move_alloc(raw, out)
-                        return
-                    end if
-                end if
-            end if
-        end if
-        allocate (out(nbytes))
-        out = 0_int8
-        if (size(d%fill) == esize .and. esize > 0) then
-            do i = 0, nelem - 1
-                out(i * esize + 1:(i + 1) * esize) = d%fill
-            end do
-        end if
-        if (nbytes == 0) return
-        select case (d%layout_class)
+        dataset_bytes = max(product(d%dims), 0_int64) * d%type%size
+    end function dataset_bytes
+
+    !> Elements start + 1 to start + count of every dimension of the selected dataset, in
+    !> file order. `out` has their size in bytes.
+    subroutine read_box(this, start, count, out)
+        class(h5_reader_t), intent(inout) :: this
+        integer(int64), intent(in) :: start(:), count(:)
+        integer(int8), intent(out), contiguous :: out(:)
+        integer(int64) :: address, length, needed, zeros(size(start))
+        integer :: code
+
+        if (size(out, kind=int64) == 0) return
+        length = dataset_bytes(this%data)
+        zeros = 0
+        select case (this%data%layout_class)
         case (0)
-            out(1:min(nbytes, d%storage_size)) = this%bytes(d%compact_address, &
-                min(nbytes, d%storage_size))
+            address = this%data%compact_address
+            if (this%data%storage_size < length) then
+                call set_fill()
+                return
+            end if
         case (1)
-            if (d%address /= UNDEFINED) then
-                if (inside(this%base + d%address, nbytes)) &
-                    out = this%m(this%base + d%address:this%base + d%address + nbytes - 1)
+            address = this%base + this%data%address
+            if (this%data%address == UNDEFINED) then
+                call set_fill()
+                return
             end if
         case (2)
-            do k = 1, nchunks
-                if (any_filter(chunks(k)%mask)) then
-                    call chunk_bytes(chunks(k), raw)
-                    if (this%bad) return
-                    call place(raw, chunks(k)%offset)
-                else if (inside(this%base + chunks(k)%address, chunks(k)%size)) then
-                    call place(this%m(this%base + chunks(k)%address: &
-                        this%base + chunks(k)%address + chunks(k)%size - 1), chunks(k)%offset)
-                end if
-            end do
+            if (.not. allocated(this%data%chunks)) call this%gather_chunks()
+            if (this%bad) return
+            needed = product((this%data%dims - 1) / this%data%chunk + 1)
+            if (this%data%chunks%count < needed) call set_fill()
+            call read_chunks(this%m, this%data%chunks, this%data%chunk, this%data%type%size, &
+                this%data%filters, start, count, out, code)
+            select case (code)
+            case (CHUNK_OK)
+                continue
+            case (CHUNK_OUTSIDE)
+                call this%fail("HDF5 data points outside the file")
+            case (CHUNK_DAMAGED)
+                call this%fail("a stored HDF5 chunk is damaged", FORTIO_EIO)
+            case (CHUNK_CHECKSUM)
+                call this%fail("the checksum of an HDF5 chunk differs", FORTIO_EIO)
+            case default
+                call this%fail("an HDF5 filter is not supported", FORTIO_ENOTSUP)
+            end select
+            return
+        case (LAYOUT_EXTERNAL)
+            call this%fail("HDF5 data in other files are not supported", FORTIO_ENOTSUP)
+            return
+        case default
+            call this%fail("virtual HDF5 datasets are not supported", FORTIO_ENOTSUP)
+            return
         end select
+        if (address < 0 .or. address > this%length - length) then
+            call this%fail("HDF5 data points outside the file")
+            return
+        end if
+        call copy_box(this%data%type%size, count, this%m(address:address + length - 1), &
+            this%data%dims, start, out, count, zeros)
 
     contains
 
-        logical function inside(a, n)
-            integer(int64), intent(in) :: a, n
+        subroutine set_fill()
+            integer(int64) :: i, width
 
-            inside = a >= 0 .and. n >= 0 .and. a + n <= this%length
-            if (.not. inside) call this%fail("HDF5 data points outside the file")
-        end function inside
-
-        !> Whether any filter of the pipeline applies to a chunk with filter mask `mask`.
-        logical function any_filter(mask)
-            integer, intent(in) :: mask
-            integer :: f
-
-            any_filter = .false.
-            do f = 1, size(d%filters)
-                if (.not. btest(mask, f - 1)) any_filter = .true.
-            end do
-        end function any_filter
-
-        !> Unfiltered bytes of a chunk. The first filter reads the mapped file directly.
-        subroutine chunk_bytes(c, b)
-            type(chunk_ref_t), intent(in) :: c
-            integer(int8), allocatable, intent(out) :: b(:)
-            integer(int8), allocatable :: tmp(:)
-            type(fortio_status_t) :: st
-            integer(int64) :: a
-            integer :: f
-            logical :: first
-
-            allocate (b(0))
-            a = this%base + c%address
-            if (.not. inside(a, c%size)) return
-            first = .true.
-            do f = size(d%filters), 1, -1
-                if (btest(c%mask, f - 1)) cycle
-                select case (d%filters(f))
-                case (1)
-                    if (first) then
-                        call decompress_zlib(this%m(a:a + c%size - 1), tmp, st, &
-                            expected_size=int(min(product(d%chunk) * esize, int(huge(1), int64))))
-                    else
-                        call decompress_zlib(b, tmp, st, &
-                            expected_size=int(min(product(d%chunk) * esize, int(huge(1), int64))))
-                    end if
-                    if (.not. st%ok()) then
-                        call this%fail("deflate: " // st%message)
-                        return
-                    end if
-                    call move_alloc(tmp, b)
-                case (2)
-                    if (first) b = this%m(a:a + c%size - 1)
-                    call unshuffle_bytes(b, int(esize), tmp)
-                    call move_alloc(tmp, b)
-                case (3)
-                    if (first) b = this%m(a:a + c%size - 1)
-                    b = b(1:size(b) - 4)
-                end select
-                first = .false.
-            end do
-            if (first) b = this%m(a:a + c%size - 1)
-        end subroutine chunk_bytes
-
-        !> Copy a chunk into `out`, clipped at the dataset edges.
-        subroutine place(b, offset)
-            integer(int8), intent(in) :: b(:)
-            integer(int64), intent(in) :: offset(:)
-            integer :: r, j
-            integer(int64) :: idx(size(offset)), run, src, dst, stride_c, stride_d
-
-            r = size(offset)
-            if (r == 0) return
-            run = min(d%chunk(r), d%dims(r) - offset(r))
-            if (run <= 0) return
-            idx = 0
-            do
-                if (all(offset(1:r - 1) + idx(1:r - 1) < d%dims(1:r - 1))) then
-                    src = 0
-                    dst = 0
-                    stride_c = 1
-                    stride_d = 1
-                    do j = r, 1, -1
-                        src = src + idx(j) * stride_c
-                        dst = dst + (offset(j) + idx(j)) * stride_d
-                        stride_c = stride_c * d%chunk(j)
-                        stride_d = stride_d * d%dims(j)
+            width = this%data%type%size
+            if (size(this%data%fill) == width) then
+                if (any(this%data%fill /= 0_int8)) then
+                    do i = 0, size(out, kind=int64) / width - 1
+                        out(i * width + 1:(i + 1) * width) = this%data%fill
                     end do
-                    if ((src + run) * esize <= size(b)) then
-                        out(dst * esize + 1:(dst + run) * esize) = b(src * esize + 1:(src + run) * esize)
-                    end if
+                    return
                 end if
-                j = r - 1
-                do while (j >= 1)
-                    idx(j) = idx(j) + 1
-                    if (idx(j) < d%chunk(j)) exit
-                    idx(j) = 0
-                    j = j - 1
-                end do
-                if (j < 1) exit
-            end do
-        end subroutine place
+            end if
+            out = 0_int8
+        end subroutine set_fill
 
-    end subroutine read_dataset
+    end subroutine read_box
 
     ! ------------------------------------------------------------------ heaps and B-trees
 
@@ -1887,18 +1929,66 @@ contains
         character(len=*), intent(in) :: path
         type(string_t), allocatable, intent(out) :: names(:)
         type(fortio_status_t), intent(inout) :: status
-        integer(int64), allocatable :: targets(:)
         integer(int64) :: address
+        integer, allocatable :: order(:)
+        integer :: group, i
 
-        allocate (names(0))
         address = this%resolve(path)
         if (address == UNDEFINED) then
+            allocate (names(0))
             if (this%finish(status)) call status%set(FORTIO_ENOTFOUND, path // " not found")
             return
         end if
-        call this%links(address, names, targets)
-        if (this%finish(status)) continue
+        group = this%links(address)
+        if (.not. this%finish(status)) then
+            allocate (names(0))
+            return
+        end if
+        allocate (names(this%groups(group)%count))
+        order = creation_order(this%groups(group))
+        do i = 1, size(names)
+            names(i) = link_name(this%groups(group), order(i))
+        end do
     end subroutine reader_children
+
+    !> The links in the order of their creation, or as stored if it is not tracked.
+    function creation_order(group) result(order)
+        type(group_cache_t), intent(in) :: group
+        integer, allocatable :: order(:), merged(:)
+        integer :: width, low, middle, high, i, j, k
+
+        order = [(i, i=1, group%count)]
+        if (any(group%created(:group%count) < 0)) return
+        allocate (merged(group%count))
+        width = 1
+        do while (width < group%count)
+            do low = 1, group%count, 2 * width
+                middle = min(low + width, group%count + 1)
+                high = min(low + 2 * width, group%count + 1)
+                i = low
+                j = middle
+                do k = low, high - 1
+                    if (i < middle .and. (j >= high .or. earlier())) then
+                        merged(k) = order(i)
+                        i = i + 1
+                    else
+                        merged(k) = order(j)
+                        j = j + 1
+                    end if
+                end do
+            end do
+            order = merged
+            width = 2 * width
+        end do
+
+    contains
+
+        pure logical function earlier()
+            earlier = .true.
+            if (j < high) earlier = group%created(order(i)) <= group%created(order(j))
+        end function earlier
+
+    end function creation_order
 
     !> Dataset dimensions in file order; empty for a scalar.
     subroutine reader_shape(this, path, dims, status)
@@ -1906,11 +1996,9 @@ contains
         character(len=*), intent(in) :: path
         integer(int64), allocatable, intent(out) :: dims(:)
         type(fortio_status_t), intent(inout) :: status
-        type(dataset_t) :: d
 
         allocate (dims(0))
-        if (.not. locate(this, path, d, status)) return
-        dims = d%dims
+        if (locate(this, path, status)) dims = this%data%dims
     end subroutine reader_shape
 
     subroutine reader_datatype(this, path, t, status)
@@ -1918,16 +2006,35 @@ contains
         character(len=*), intent(in) :: path
         type(h5_type_t), intent(out) :: t
         type(fortio_status_t), intent(inout) :: status
-        type(dataset_t) :: d
 
-        if (.not. locate(this, path, d, status)) return
-        t = d%type
+        if (locate(this, path, status)) t = this%data%type
     end subroutine reader_datatype
 
-    logical function locate(this, path, d, status)
+    !> Select the object `path`. `dims` stays unallocated for a group.
+    subroutine reader_inspect(this, path, t, dims, status)
         class(h5_reader_t), intent(inout) :: this
         character(len=*), intent(in) :: path
-        type(dataset_t), intent(out) :: d
+        type(h5_type_t), intent(out) :: t
+        integer(int64), allocatable, intent(out) :: dims(:)
+        type(fortio_status_t), intent(inout) :: status
+        integer(int64) :: address
+
+        address = this%resolve(path)
+        if (address == UNDEFINED) then
+            if (this%finish(status)) call status%set(FORTIO_ENOTFOUND, path // " not found")
+            return
+        end if
+        call this%select(address)
+        if (.not. this%finish(status)) return
+        if (.not. this%selected_dataset) return
+        t = this%data%type
+        dims = this%data%dims
+    end subroutine reader_inspect
+
+    !> Select the dataset `path`.
+    logical function locate(this, path, status)
+        class(h5_reader_t), intent(inout) :: this
+        character(len=*), intent(in) :: path
         type(fortio_status_t), intent(inout) :: status
         integer(int64) :: address
 
@@ -1937,8 +2044,12 @@ contains
             if (this%finish(status)) call status%set(FORTIO_ENOTFOUND, path // " not found")
             return
         end if
-        d = this%dataset(address)
+        call this%select(address)
         locate = this%finish(status)
+        if (locate .and. .not. this%selected_dataset) then
+            call status%set(FORTIO_ETYPE, path // " is not a dataset")
+            locate = .false.
+        end if
     end function locate
 
     !> Element bytes in file order, with the datatype and dimensions.
@@ -1949,28 +2060,96 @@ contains
         type(h5_type_t), intent(out) :: t
         integer(int64), allocatable, intent(out) :: dims(:)
         type(fortio_status_t), intent(inout) :: status
-        type(dataset_t) :: d
 
-        allocate (raw(0), dims(0))
-        if (.not. locate(this, path, d, status)) return
-        call read_dataset(this, d, raw)
-        t = d%type
-        dims = d%dims
-        if (this%finish(status)) continue
+        if (.not. locate(this, path, status)) then
+            allocate (raw(0), dims(0))
+            return
+        end if
+        t = this%data%type
+        dims = this%data%dims
+        allocate (raw(dataset_bytes(this%data)))
+        call this%read_bytes(0 * dims, dims, raw, status)
     end subroutine reader_read_raw
+
+    !> Element bytes of a box of the selected dataset.
+    subroutine reader_read_bytes(this, start, count, raw, status)
+        class(h5_reader_t), intent(inout) :: this
+        integer(int64), intent(in) :: start(:), count(:)
+        integer(int8), intent(out), contiguous :: raw(:)
+        type(fortio_status_t), intent(inout) :: status
+
+        call this%read_box(start, count, raw)
+        if (this%finish(status)) continue
+    end subroutine reader_read_bytes
+
+    !> Numbers of a box of the selected dataset, elements start + 1 to start + count of
+    !> every dimension in file order.
+    subroutine reader_read_real64_box(this, start, count, values, status)
+        class(h5_reader_t), intent(inout) :: this
+        integer(int64), intent(in) :: start(:), count(:)
+        real(real64), intent(out), contiguous, target :: values(:)
+        type(fortio_status_t), intent(inout) :: status
+        integer(int8), allocatable :: raw(:)
+        integer(int8), pointer, contiguous :: bytes(:)
+        integer(int64) :: n
+
+        call status%clear()
+        n = size(values, kind=int64)
+        if (n == 0) return
+        associate (t => this%data%type)
+            if (t%class == H5_FLOAT .and. t%size == 8 .and. native_order(t%little_endian)) then
+                call c_f_pointer(c_loc(values), bytes, [8 * n])
+                call this%read_bytes(start, count, bytes, status)
+                return
+            end if
+            allocate (raw(n * t%size))
+        end associate
+        call this%read_bytes(start, count, raw, status)
+        if (status%ok()) call convert_real64(raw, this%data%type, values, status)
+    end subroutine reader_read_real64_box
+
+    subroutine reader_read_int32_box(this, start, count, values, status)
+        class(h5_reader_t), intent(inout) :: this
+        integer(int64), intent(in) :: start(:), count(:)
+        integer(int32), intent(out), contiguous, target :: values(:)
+        type(fortio_status_t), intent(inout) :: status
+        integer(int8), allocatable :: raw(:)
+        integer(int8), pointer, contiguous :: bytes(:)
+        integer(int64), allocatable :: wide(:)
+        integer(int64) :: n
+
+        call status%clear()
+        n = size(values, kind=int64)
+        if (n == 0) return
+        associate (t => this%data%type)
+            if ((t%class == H5_INTEGER .or. t%class == H5_ENUM) .and. t%size == 4 .and. &
+                t%signed .and. t%full_width .and. native_order(t%little_endian)) then
+                call c_f_pointer(c_loc(values), bytes, [4 * n])
+                call this%read_bytes(start, count, bytes, status)
+                return
+            end if
+            allocate (raw(n * t%size))
+        end associate
+        call this%read_bytes(start, count, raw, status)
+        if (.not. status%ok()) return
+        call decode_int64(raw, this%data%type, wide, status)
+        if (.not. status%ok()) return
+        if (any(wide > huge(1_int32) .or. wide < -huge(1_int32) - 1)) then
+            call status%set(FORTIO_ERANGE, "a value does not fit 32-bit integers")
+            return
+        end if
+        values = int(wide, int32)
+    end subroutine reader_read_int32_box
 
     subroutine reader_read_real64(this, path, values, status)
         class(h5_reader_t), intent(inout) :: this
         character(len=*), intent(in) :: path
         real(real64), allocatable, intent(out) :: values(:)
         type(fortio_status_t), intent(inout) :: status
-        integer(int8), allocatable :: raw(:)
-        type(h5_type_t) :: t
-        integer(int64), allocatable :: dims(:)
 
-        call this%read_raw(path, raw, t, dims, status)
-        if (.not. status%ok()) return
-        call decode_real64(raw, t, values, status)
+        if (.not. locate(this, path, status)) return
+        allocate (values(max(product(this%data%dims), 0_int64)))
+        call this%read_real64_box(0 * this%data%dims, this%data%dims, values, status)
     end subroutine reader_read_real64
 
     subroutine reader_read_int64(this, path, values, status)
@@ -1992,49 +2171,53 @@ contains
         character(len=*), intent(in) :: path
         integer(int32), allocatable, intent(out) :: values(:)
         type(fortio_status_t), intent(inout) :: status
-        integer(int64), allocatable :: wide(:)
 
-        call this%read_int64(path, wide, status)
-        if (.not. status%ok()) return
-        if (any(wide > huge(1_int32) .or. wide < -huge(1_int32) - 1)) then
-            call status%set(FORTIO_ETYPE, path // " does not fit 32-bit integers")
-            return
-        end if
-        values = int(wide, int32)
+        if (.not. locate(this, path, status)) return
+        allocate (values(max(product(this%data%dims), 0_int64)))
+        call this%read_int32_box(0 * this%data%dims, this%data%dims, values, status)
     end subroutine reader_read_int32
 
     subroutine reader_read_complex(this, path, values, status)
         class(h5_reader_t), intent(inout) :: this
         character(len=*), intent(in) :: path
-        complex(real64), allocatable, intent(out) :: values(:)
+        complex(real64), allocatable, intent(out), target :: values(:)
         type(fortio_status_t), intent(inout) :: status
-        integer(int8), allocatable :: raw(:)
+        integer(int8), allocatable :: raw(:), part(:, :)
         type(h5_type_t) :: t
         integer(int64), allocatable :: dims(:)
         real(real64), allocatable :: re(:), im(:)
-        integer(int64) :: n, i, esize
-        integer(int8), allocatable :: part(:)
+        integer(int8), pointer, contiguous :: bytes(:)
+        integer(int64) :: n, i
 
-        call this%read_raw(path, raw, t, dims, status)
-        if (.not. status%ok()) return
-        if (.not. t%is_complex()) then
+        if (.not. locate(this, path, status)) return
+        if (.not. this%data%type%is_complex()) then
             call status%set(FORTIO_ETYPE, path // " is not complex")
             return
         end if
-        esize = t%size
-        n = size(raw) / esize
-        allocate (part(n * t%members(1)%size))
-        do i = 0, n - 1
-            part(i * t%members(1)%size + 1:(i + 1) * t%members(1)%size) = &
-                raw(i * esize + t%member_offsets(1) + 1:i * esize + t%member_offsets(1) + t%members(1)%size)
+        n = max(product(this%data%dims), 0_int64)
+        t = this%data%type
+        if (n > 0 .and. t%size == 16 .and. all(t%member_offsets == [0, 8]) .and. &
+            all(t%members%size == 8) .and. native_order(t%members(1)%little_endian) .and. &
+            native_order(t%members(2)%little_endian)) then
+            allocate (values(n))
+            call c_f_pointer(c_loc(values), bytes, [16 * n])
+            call this%read_bytes(0 * this%data%dims, this%data%dims, bytes, status)
+            return
+        end if
+        call this%read_raw(path, raw, t, dims, status)
+        if (.not. status%ok()) return
+        allocate (part(t%members(1)%size, n))
+        do i = 1, n
+            part(:, i) = raw((i - 1) * t%size + t%member_offsets(1) + 1: &
+                (i - 1) * t%size + t%member_offsets(1) + t%members(1)%size)
         end do
-        call decode_real64(part, t%members(1), re, status)
-        do i = 0, n - 1
-            part(i * t%members(2)%size + 1:(i + 1) * t%members(2)%size) = &
-                raw(i * esize + t%member_offsets(2) + 1:i * esize + t%member_offsets(2) + t%members(2)%size)
+        call decode_real64(reshape(part, [size(part)]), t%members(1), re, status)
+        do i = 1, n
+            part(:, i) = raw((i - 1) * t%size + t%member_offsets(2) + 1: &
+                (i - 1) * t%size + t%member_offsets(2) + t%members(2)%size)
         end do
-        call decode_real64(part, t%members(2), im, status)
-        values = cmplx(re, im, real64)
+        if (status%ok()) call decode_real64(reshape(part, [size(part)]), t%members(2), im, status)
+        if (status%ok()) values = cmplx(re, im, real64)
     end subroutine reader_read_complex
 
     subroutine reader_read_strings(this, path, values, status)
@@ -2226,121 +2409,124 @@ contains
         end do
     end function text_of
 
-    !> Element bytes in native order.
-    pure function native(b, little_endian) result(out)
-        integer(int8), intent(in) :: b(:)
-        logical, intent(in) :: little_endian
-        integer(int8) :: out(size(b))
-
-        if (little_endian .eqv. (transfer(1_int32, 1_int8) == 1_int8)) then
-            out = b
-        else
-            out = b(size(b):1:-1)
-        end if
-    end function native
-
-    !> Whether the byte order `little_endian` is the native one.
-    pure logical function native_order(little_endian)
-        logical, intent(in) :: little_endian
-
-        native_order = little_endian .eqv. (transfer(1_int32, 1_int8) == 1_int8)
-    end function native_order
-
     subroutine decode_real64(raw, t, values, status)
-        integer(int8), intent(in), target, contiguous :: raw(:)
+        integer(int8), intent(in), contiguous :: raw(:)
         class(h5_element_type_t), intent(in) :: t
         real(real64), allocatable, intent(out) :: values(:)
         type(fortio_status_t), intent(inout) :: status
-        integer(int64) :: n, i
-        integer(int64), allocatable :: ints(:)
-        integer :: s
+
+        allocate (values(size(raw, kind=int64) / max(t%size, 1)))
+        call convert_real64(raw, t, values, status)
+    end subroutine decode_real64
+
+    subroutine convert_real64(raw, t, values, status)
+        integer(int8), intent(in), target, contiguous :: raw(:)
+        class(h5_element_type_t), intent(in) :: t
+        real(real64), intent(out) :: values(:)
+        type(fortio_status_t), intent(inout) :: status
+        integer(int64), allocatable :: whole(:)
+        integer(int8), allocatable, target :: swapped(:)
+        real(real64), pointer :: r8(:)
+        real(real32), pointer :: r4(:)
+        type(c_ptr) :: address
+        integer(int64) :: n
 
         call status%clear()
-        s = t%size
-        if (s == 0) then
-            allocate (values(0))
-            return
-        end if
-        n = size(raw) / s
-        allocate (values(n))
+        n = size(values, kind=int64)
+        if (n == 0) return
         select case (t%class)
         case (H5_FLOAT)
-            if (s == 8 .and. native_order(t%little_endian) .and. n > 0) then
-                block
-                    real(real64), pointer :: native_values(:)
-
-                    call c_f_pointer(c_loc(raw), native_values, [n])
-                    values(:) = native_values
-                end block
+            if (t%size /= 8 .and. t%size /= 4) then
+                call status%set(FORTIO_ENOTSUP, "floating-point size is not supported")
                 return
             end if
-            do i = 0, n - 1
-                select case (s)
-                case (8)
-                    values(i + 1) = transfer(native(raw(i * 8 + 1:i * 8 + 8), t%little_endian), 1.0_real64)
-                case (4)
-                    values(i + 1) = real(transfer(native(raw(i * 4 + 1:i * 4 + 4), t%little_endian), &
-                        1.0_real32), real64)
-                case default
-                    call status%set(FORTIO_ENOTSUP, "floating-point size is not supported")
-                    return
-                end select
-            end do
+            address = c_loc(raw)
+            if (.not. native_order(t%little_endian)) then
+                allocate (swapped(size(raw, kind=int64)))
+                call exchange(raw, t%size, swapped)
+                address = c_loc(swapped)
+            end if
+            if (t%size == 8) then
+                call c_f_pointer(address, r8, [n])
+                values = r8
+            else
+                call c_f_pointer(address, r4, [n])
+                values = real(r4, real64)
+            end if
         case (H5_INTEGER, H5_ENUM)
-            call decode_int64(raw, t, ints, status)
-            if (status%ok()) values = real(ints, real64)
+            call decode_int64(raw, t, whole, status)
+            if (.not. status%ok()) return
+            values = real(whole, real64)
+            ! From 2**63 on: half the number, its last bit kept for the rounding.
+            if (t%size == 8 .and. .not. t%signed) where (whole < 0) &
+                values = 2 * real(ior(shiftr(whole, 1), iand(whole, 1_int64)), real64)
         case default
             call status%set(FORTIO_ETYPE, "data are not numeric")
         end select
-    end subroutine decode_real64
+    end subroutine convert_real64
 
+    !> Integers of any width. Unsigned ones of 8 bytes keep their bits.
     subroutine decode_int64(raw, t, values, status)
         integer(int8), intent(in), target, contiguous :: raw(:)
         class(h5_element_type_t), intent(in) :: t
         integer(int64), allocatable, intent(out) :: values(:)
         type(fortio_status_t), intent(inout) :: status
-        integer(int64) :: n, i
-        integer :: s
-        integer(int8) :: b(8)
-        logical :: signed, little
+        integer(int8), allocatable, target :: swapped(:)
+        integer(int64), pointer :: i8(:)
+        integer(int32), pointer :: i4(:)
+        integer(int16), pointer :: i2(:)
+        type(c_ptr) :: address
+        integer(int64) :: n, i, sign_bit
 
         call status%clear()
+        allocate (values(0))
         if (t%class /= H5_INTEGER .and. t%class /= H5_ENUM) then
             call status%set(FORTIO_ETYPE, "data are not integers")
-            allocate (values(0))
             return
         end if
-        s = t%size
-        signed = t%signed
-        little = t%little_endian
-        n = size(raw) / s
+        if (t%size < 1 .or. t%size > 8) then
+            call status%set(FORTIO_ETYPE, "integer width is not supported")
+            return
+        end if
+        if (.not. t%full_width) then
+            call status%set(FORTIO_ENOTSUP, "integers with padding bits are not supported")
+            return
+        end if
+        n = size(raw, kind=int64) / t%size
+        if (n == 0) return
+        deallocate (values)
         allocate (values(n))
-        if (signed .and. native_order(little) .and. n > 0 .and. (s == 8 .or. s == 4)) then
-            block
-                integer(int64), pointer :: v8(:)
-                integer(int32), pointer :: v4(:)
-
-                if (s == 8) then
-                    call c_f_pointer(c_loc(raw), v8, [n])
-                    values(:) = v8
-                else
-                    call c_f_pointer(c_loc(raw), v4, [n])
-                    values(:) = int(v4, int64)
-                end if
-            end block
-            return
+        address = c_loc(raw)
+        if (.not. native_order(t%little_endian)) then
+            allocate (swapped(size(raw, kind=int64)))
+            call exchange(raw, t%size, swapped)
+            address = c_loc(swapped)
         end if
-        do i = 0, n - 1
-            if (little) then
-                b(1:s) = raw(i * s + 1:i * s + s)
-            else
-                b(1:s) = raw(i * s + s:i * s + 1:-1)
-            end if
-            values(i + 1) = le(b(1:s))
-            if (signed .and. s < 8) then
-                if (btest(values(i + 1), 8 * s - 1)) values(i + 1) = values(i + 1) - shiftl(1_int64, 8 * s)
-            end if
-        end do
+        select case (t%size)
+        case (8)
+            call c_f_pointer(address, i8, [n])
+            values = i8
+            return
+        case (4)
+            call c_f_pointer(address, i4, [n])
+            values = i4
+        case (2)
+            call c_f_pointer(address, i2, [n])
+            values = i2
+        case (1)
+            values = raw
+        case default
+            do i = 1, n
+                if (t%little_endian) then
+                    values(i) = le(raw((i - 1) * t%size + 1:i * t%size))
+                else
+                    values(i) = le(raw(i * t%size:(i - 1) * t%size + 1:-1))
+                end if
+            end do
+            sign_bit = shiftl(1_int64, 8 * t%size - 1)
+            values = ieor(values, sign_bit) - sign_bit
+        end select
+        if (.not. t%signed) values = iand(values, shiftl(1_int64, 8 * t%size) - 1)
     end subroutine decode_int64
 
     !> Fixed-length and variable-length strings; trailing padding removed.

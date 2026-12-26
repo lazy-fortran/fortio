@@ -2,7 +2,8 @@ module fortio_hdf5_writer
     use, intrinsic :: iso_fortran_env, only: int8, int32, int64, real32, real64
     use fortio_bytes, only: byte_writer_t
     use fortio_checksum, only: lookup3_checksum
-    use fortio_deflate, only: deflate_compress, shuffle_bytes
+    use fortio_compression, only: compress_zlib
+    use fortio_shuffle, only: shuffle
     use fortio_status, only: fortio_status_t, FORTIO_ESTATE, FORTIO_ESHAPE, &
         FORTIO_ENOTSUP
     implicit none
@@ -1293,12 +1294,14 @@ contains
             if (.not. this%datasets(i)%deflate) cycle
             call encode_dataset_bytes(this%datasets(i), raw)
             if (this%datasets(i)%shuffle) then
-                call shuffle_bytes(raw, dataset_element_size(this%datasets(i)), shuffled)
-                call deflate_compress(shuffled, this%datasets(i)%deflate_level, &
-                    this%datasets(i)%filtered_bytes, status)
+                if (allocated(shuffled)) deallocate(shuffled)
+                allocate(shuffled(size(raw)))
+                call shuffle(raw, dataset_element_size(this%datasets(i)), shuffled)
+                call compress_zlib(shuffled, this%datasets(i)%filtered_bytes, status, &
+                    this%datasets(i)%deflate_level)
             else
-                call deflate_compress(raw, this%datasets(i)%deflate_level, &
-                    this%datasets(i)%filtered_bytes, status)
+                call compress_zlib(raw, this%datasets(i)%filtered_bytes, status, &
+                    this%datasets(i)%deflate_level)
             end if
             if (.not. status%ok()) return
         end do
