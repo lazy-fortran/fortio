@@ -4,6 +4,7 @@ program test_netcdf4_read
         NF90_NOERR, NF90_NOWRITE, &
         nf90_close, nf90_get_att, nf90_get_var, nf90_inq_dimid, nf90_inq_varid, &
         nf90_inquire_attribute, nf90_inquire_dimension, nf90_open
+    use fortio, only: fortio_file_t, fortio_status_t
     implicit none
 
     character(len=1024) :: fixture, cdl, command
@@ -116,4 +117,20 @@ program test_netcdf4_read
     if (mode_name(1) /= "alpha" .or. mode_name(2) /= "beta") &
         error stop "NetCDF-4 string array differs from ncgen oracle"
     if (nf90_close(ncid) /= NF90_NOERR) error stop "NetCDF-4 oracle close failed"
+    if (.not. has("radius") .or. has("absent")) error stop "NetCDF-4 lookup differs"
+
+contains
+
+    !> The file is a local variable, which the compiler finalizes at the return.
+    logical function has(name)
+        character(len=*), intent(in) :: name
+        type(fortio_file_t) :: file
+        type(fortio_status_t) :: status
+
+        call file%open(trim(fixture), status)
+        if (.not. status%ok()) error stop "NetCDF-4 open through fortio_file_t failed"
+        call file%exists(name, has, status)
+        if (.not. status%ok()) error stop "NetCDF-4 lookup through fortio_file_t failed"
+        call file%close(status)
+    end function has
 end program test_netcdf4_read
