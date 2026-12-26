@@ -127,7 +127,8 @@ contains
         type(fortio_file_t) :: file
         type(fortio_status_t) :: status
 
-        call file%open(trim(fixture), status)
+        ! Trailing blanks of the path do not count, as in an open statement.
+        call file%open(fixture, status)
         if (.not. status%ok()) error stop "NetCDF-4 open through fortio_file_t failed"
         call file%exists(name, has, status)
         if (.not. status%ok()) error stop "NetCDF-4 lookup through fortio_file_t failed"
