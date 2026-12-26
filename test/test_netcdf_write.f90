@@ -14,6 +14,9 @@ program test_netcdf_write
     call get_command_argument(1, chunked)
     call get_command_argument(2, classic)
     call get_command_argument(3, verifier)
+    if (len_trim(chunked) == 0) chunked = "fortio-write.nc"
+    if (len_trim(classic) == 0) classic = "fortio-write-classic.nc"
+    if (len_trim(verifier) == 0) verifier = "test/fixtures/verify_netcdf_write.py"
     do k = 1, NZ
         do j = 1, NY
             do i = 1, NX
