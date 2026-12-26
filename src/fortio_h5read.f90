@@ -68,7 +68,35 @@ module fortio_h5read
         integer(int64) :: size = 0
     end type message_t
 
+    !> A header message as it is in the file.
+    type, public :: h5_message_t
+        integer :: kind = 0
+        integer :: flags = 0
+        integer(int8), allocatable :: bytes(:)
+    end type h5_message_t
+
+    !> The header of an object for a writer that changes the file.
+    type, public :: h5_header_t
+        !> Address and length of the first part.
+        integer(int64) :: address = UNDEFINED, room = 0
+        logical :: is_group = .false.
+        !> Hard links to the object.
+        integer(int64) :: references = 1
+        !> Messages other than links and attributes.
+        type(h5_message_t), allocatable :: messages(:)
+        type(h5_message_t), allocatable :: attributes(:)
+        type(string_t), allocatable :: attribute_names(:)
+        !> Hard links in the order of creation, and all others.
+        type(string_t), allocatable :: names(:)
+        integer(int64), allocatable :: targets(:)
+        type(h5_message_t), allocatable :: other_links(:)
+        !> Space of data that are neither in the header nor in chunks.
+        integer(int64) :: data_address = UNDEFINED, data_bytes = 0
+    end type h5_header_t
+
     type :: object_t
+        !> Length of the first part.
+        integer(int64) :: room = 0
         type(message_t), allocatable :: messages(:)
         integer :: count = 0
     end type object_t
@@ -84,6 +112,8 @@ module fortio_h5read
         !> Creation order of the links, -1 if the file does not track it.
         integer(int64), allocatable :: created(:)
         integer, allocatable :: slots(:)
+        !> Soft and external links.
+        type(h5_message_t), allocatable :: others(:)
     end type group_cache_t
 
     type :: attribute_t
@@ -123,6 +153,7 @@ module fortio_h5read
         integer :: length_size = 8
         integer(int64) :: base = 0
         integer(int64) :: root = UNDEFINED
+        integer(int64) :: superblock = 0
         logical :: bad = .false.
         integer :: error_code = FORTIO_EFORMAT
         type(string_t) :: error
@@ -143,6 +174,9 @@ module fortio_h5read
         procedure :: shape => reader_shape
         procedure :: datatype => reader_datatype
         procedure :: read_raw => reader_read_raw
+        procedure :: header => reader_header
+        procedure :: raw_type => reader_raw_type
+        procedure :: superblock_bytes => reader_superblock_bytes
         procedure :: inspect => reader_inspect
         procedure :: read_real64_box => reader_read_real64_box
         procedure :: read_int32_box => reader_read_int32_box
@@ -181,6 +215,7 @@ module fortio_h5read
         procedure, private :: gather_chunks
         procedure, private :: read_box
         procedure, private :: attributes
+        procedure, private :: attribute_messages
         procedure, private :: parse_attribute
         procedure, private :: fheap_object
         procedure, private :: bt2_records
@@ -348,6 +383,7 @@ contains
             call status%set(FORTIO_EFORMAT, path // " is not an HDF5 file")
             return
         end if
+        this%superblock = sb
         version = int(this%u(sb + 8, 1))
         select case (version)
         case (0, 1)
@@ -421,6 +457,7 @@ contains
             chunk_size = this%u(a, 2**iand(flags, 3))
             a = a + 2**iand(flags, 3)
             call v2_messages(a, chunk_size, flags)
+            obj%room = a + chunk_size + 4 - (this%base + address)
             k = 0
             do while (k < ncont)
                 k = k + 1
@@ -436,6 +473,7 @@ contains
             end if
             nmessages = int(this%u(a + 2, 2))
             chunk_size = this%u(a + 8, 4)
+            obj%room = 16 + chunk_size
             call v1_messages(a + 16, chunk_size)
             k = 0
             do while (k < ncont)
@@ -587,8 +625,9 @@ contains
         if (size(found) > 0) call symbol_table(this%u(found(1)%address, this%offset_size), &
             this%u(found(1)%address + this%offset_size, this%offset_size))
         found = this%object_messages(obj, 6)
+        allocate (group%others(0))
         do i = 1, size(found)
-            call link_message(found(i)%address)
+            call link_message(found(i)%address, found(i)%size)
         end do
         found = this%object_messages(obj, 2)
         if (size(found) > 0) then
@@ -602,7 +641,7 @@ contains
                 do i = 1, nrec
                     call this%fheap_object(heap, records(i) + 4, oa, ol)
                     if (this%bad) return
-                    call link_message(oa)
+                    call link_message(oa, ol)
                 end do
             end if
         end if
@@ -657,8 +696,8 @@ contains
             group%count = n
         end subroutine push
 
-        subroutine link_message(a)
-            integer(int64), intent(in) :: a
+        subroutine link_message(a, length)
+            integer(int64), intent(in) :: a, length
             integer(int64) :: p, nlen, created
             integer :: flags, ltype, width
 
@@ -678,8 +717,11 @@ contains
             width = 2**iand(flags, 3)
             nlen = this%u(p, width)
             p = p + width
-            if (ltype == 0) call push(p, nlen, &
-                this%u(p + nlen, this%offset_size), created)
+            if (ltype == 0) then
+                call push(p, nlen, this%u(p + nlen, this%offset_size), created)
+            else
+                call append_message(group%others, 6, 0, this%bytes(a, length))
+            end if
         end subroutine link_message
 
         recursive subroutine symbol_table(btree_address, heap_address)
@@ -715,11 +757,40 @@ contains
                     entry = this%base + child + 8 + j * (2 * this%offset_size + 24)
                     name_offset = this%u(entry, this%offset_size)
                     name_offset = this%base + data_segment + name_offset
+                    if (this%u(entry + 2 * this%offset_size, 4) == 2) then
+                        call soft_link(name_offset, this%base + data_segment + &
+                            this%u(entry + 2 * this%offset_size + 8, 4))
+                        cycle
+                    end if
                     call push(name_offset, c_length(name_offset), &
                         this%u(entry + this%offset_size, this%offset_size), -1_int64)
                 end do
             end do
         end subroutine group_node
+
+        !> Keeps the soft link of a symbol table as a link message.
+        subroutine soft_link(name, path)
+            integer(int64), intent(in) :: name, path
+            integer(int64) :: n, m
+
+            n = c_length(name)
+            m = c_length(path)
+            if (n > 32767 .or. m > 32767) then
+                call this%fail("an HDF5 soft link is too long")
+                return
+            end if
+            call append_message(group%others, 6, 0, [1_int8, 9_int8, 1_int8, low(n), &
+                int(n / 256, int8), this%bytes(name, n), low(m), int(m / 256, int8), &
+                this%bytes(path, m)])
+        end subroutine soft_link
+
+        pure integer(int8) function low(n)
+            integer(int64), intent(in) :: n
+            integer :: byte
+
+            byte = int(iand(n, 255_int64))
+            low = int(byte - merge(256, 0, byte > 127), int8)
+        end function low
 
         !> Bytes before the next zero byte.
         integer(int64) function c_length(a)
@@ -1847,18 +1918,27 @@ contains
         class(h5_reader_t), intent(inout) :: this
         integer(int64), intent(in) :: address
         type(attribute_t), allocatable :: attrs(:)
-        type(object_t) :: obj
         type(message_t), allocatable :: found(:)
+        integer :: i
+
+        found = this%attribute_messages(this%parse_object(address))
+        allocate (attrs(size(found)))
+        do i = 1, size(found)
+            attrs(i) = this%parse_attribute(found(i)%address)
+        end do
+    end function attributes
+
+    !> The attributes in the header and those in a heap.
+    function attribute_messages(this, obj) result(all)
+        class(h5_reader_t), intent(inout) :: this
+        type(object_t), intent(in) :: obj
+        type(message_t), allocatable :: all(:)
+        type(message_t), allocatable :: found(:), dense(:)
         integer(int64), allocatable :: records(:)
         integer :: i, record_size, nrec, flags
         integer(int64) :: heap, btree, oa, ol
 
-        allocate (attrs(0))
-        obj = this%parse_object(address)
-        found = this%object_messages(obj, 12)
-        do i = 1, size(found)
-            call append_attribute(attrs, this%parse_attribute(found(i)%address))
-        end do
+        all = this%object_messages(obj, 12)
         found = this%object_messages(obj, 21)
         if (size(found) == 0) return
         flags = int(this%u(found(1)%address + 1, 1))
@@ -1867,25 +1947,29 @@ contains
             this%offset_size)
         if (heap == UNDEFINED .or. btree == UNDEFINED) return
         call this%bt2_records(btree, records, record_size, nrec)
+        allocate (dense(nrec))
         do i = 1, nrec
             ! type-8 records start with the heap ID of the attribute message
             call this%fheap_object(heap, records(i), oa, ol)
             if (this%bad) return
-            call append_attribute(attrs, this%parse_attribute(oa))
+            dense(i) = message_t(12, 0, oa, ol)
         end do
-    end function attributes
+        all = [all, dense]
+    end function attribute_messages
 
-    !> See `append` in fortio_string.
-    subroutine append_attribute(list, item)
-        type(attribute_t), allocatable, intent(inout) :: list(:)
-        type(attribute_t), intent(in) :: item
-        type(attribute_t), allocatable :: grown(:)
+    subroutine append_message(list, kind, flags, bytes)
+        type(h5_message_t), allocatable, intent(inout) :: list(:)
+        integer, intent(in) :: kind, flags
+        integer(int8), intent(in) :: bytes(:)
+        type(h5_message_t), allocatable :: grown(:)
 
         allocate (grown(size(list) + 1))
         grown(:size(list)) = list
-        grown(size(grown)) = item
+        grown(size(grown))%kind = kind
+        grown(size(grown))%flags = flags
+        grown(size(grown))%bytes = bytes
         call move_alloc(grown, list)
-    end subroutine append_attribute
+    end subroutine append_message
 
     ! ------------------------------------------------------------------ public queries
 
@@ -2061,6 +2145,110 @@ contains
         allocate (raw(dataset_bytes(this%data)))
         call this%read_bytes(0 * dims, dims, raw, status)
     end subroutine reader_read_raw
+
+    !> The header of the object `path`, for `fortio_h5write`.
+    subroutine reader_header(this, path, header, status)
+        class(h5_reader_t), intent(inout) :: this
+        character(len=*), intent(in) :: path
+        type(h5_header_t), intent(out) :: header
+        type(fortio_status_t), intent(inout) :: status
+        type(object_t) :: obj
+        type(message_t), allocatable :: found(:)
+        type(attribute_t) :: attribute
+        integer, allocatable :: order(:)
+        integer :: i, group
+
+        allocate (header%messages(0), header%attributes(0))
+        allocate (header%names(0), header%targets(0), header%other_links(0))
+        header%address = this%resolve(path)
+        if (header%address == UNDEFINED) then
+            if (this%finish(status)) call status%set(FORTIO_ENOTFOUND, path // " not found")
+            return
+        end if
+        obj = this%parse_object(header%address)
+        header%room = obj%room
+        if (this%u(this%base + header%address, 1) == 1) &
+            header%references = this%u(this%base + header%address + 4, 4)
+        found = this%attribute_messages(obj)
+        allocate (header%attribute_names(size(found)))
+        do i = 1, size(found)
+            attribute = this%parse_attribute(found(i)%address)
+            header%attribute_names(i) = attribute%name
+            call append_message(header%attributes, 12, found(i)%flags, &
+                this%bytes(found(i)%address, found(i)%size))
+        end do
+        do i = 1, obj%count
+            select case (obj%messages(i)%kind)
+            case (2, 6, 17)
+                header%is_group = .true.
+            case (10, 12, 21)
+                continue
+            case default
+                if (obj%messages(i)%kind == 22) &
+                    header%references = this%u(obj%messages(i)%address + 1, 4)
+                call append_message(header%messages, obj%messages(i)%kind, obj%messages(i)%flags, &
+                    this%bytes(obj%messages(i)%address, obj%messages(i)%size))
+            end select
+        end do
+        if (header%is_group) then
+            group = this%links(header%address)
+            if (group > 0) then
+                order = creation_order(this%groups(group))
+                deallocate (header%names)
+                allocate (header%names(size(order)))
+                do i = 1, size(order)
+                    header%names(i) = link_name(this%groups(group), order(i))
+                end do
+                header%targets = this%groups(group)%targets(order)
+                header%other_links = this%groups(group)%others
+            end if
+        else
+            call this%select(header%address)
+            if (this%selected_dataset .and. this%data%layout_class == 1) then
+                header%data_address = this%data%address
+                header%data_bytes = dataset_bytes(this%data)
+            end if
+        end if
+        if (.not. this%finish(status)) return
+    end subroutine reader_header
+
+    !> The datatype message of the dataset `path`.
+    subroutine reader_raw_type(this, path, bytes, status)
+        class(h5_reader_t), intent(inout) :: this
+        character(len=*), intent(in) :: path
+        integer(int8), allocatable, intent(out) :: bytes(:)
+        type(fortio_status_t), intent(inout) :: status
+        type(message_t), allocatable :: found(:)
+        type(message_t) :: message
+
+        allocate (bytes(0))
+        if (.not. locate(this, path, status)) return
+        found = this%object_messages(this%parse_object(this%selected), 3)
+        if (size(found) > 0) then
+            message = this%shared_target(found(1), 3)
+            bytes = this%bytes(message%address, message%size)
+        end if
+        if (.not. this%finish(status)) return
+    end subroutine reader_raw_type
+
+    !> The superblock, its address, the address that all others count from, the length
+    !> of the file and whether addresses take eight bytes.
+    subroutine reader_superblock_bytes(this, bytes, address, base, length, wide)
+        class(h5_reader_t), intent(inout) :: this
+        integer(int8), allocatable, intent(out) :: bytes(:)
+        integer(int64), intent(out) :: address, base, length
+        logical, intent(out) :: wide
+        integer(int64) :: n
+
+        n = 48
+        if (this%u(this%superblock + 8, 1) == 0) n = 96
+        if (this%u(this%superblock + 8, 1) == 1) n = 100
+        bytes = this%bytes(this%superblock, n)
+        address = this%superblock
+        base = this%base
+        length = this%length
+        wide = this%offset_size == 8 .and. this%length_size == 8
+    end subroutine reader_superblock_bytes
 
     !> Element bytes of a box of the selected dataset.
     subroutine reader_read_bytes(this, start, count, raw, status)

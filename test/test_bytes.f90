@@ -14,62 +14,45 @@ program test_bytes
     b8 = [int(z'01', int8), int(z'23', int8), int(z'45', int8), int(z'67', int8), &
           int(z'89', int8), int(z'ab', int8), int(z'cd', int8), int(z'ef', int8)]
 
-    call check_reset_length()
+    call check_length()
 
 contains
 
-    subroutine check_reset_length()
+    !> Bytes written over others, a file cut and one extended.
+    subroutine check_length()
         type(byte_writer_t) :: writer
         type(fortio_status_t) :: status
         integer(int8) :: received(16)
         integer :: unit
         integer(int64) :: file_size
-        character(len=*), parameter :: path = "fortio-bytes-reset.bin"
+        character(len=*), parameter :: path = "fortio-bytes-length.bin"
 
         call writer%open(path, status)
         if (.not. status%ok()) error stop status%message
         call writer%write_bytes(b8, status)
         if (.not. status%ok()) error stop status%message
-        call writer%reset(status, 4_int64)
-        if (.not. status%ok()) error stop status%message
-        if (writer%position /= 1_int64) error stop "reset did not rewind"
+        call writer%seek(1_int64)
         call writer%write_bytes(b2, status)
         if (.not. status%ok()) error stop status%message
+        call writer%truncate(4_int64, status)
+        if (.not. status%ok()) error stop status%message
         call writer%close(status)
         if (.not. status%ok()) error stop status%message
-
-        inquire(file=path, size=file_size)
-        if (file_size /= 4_int64) error stop "reset did not shrink output"
-        open(newunit=unit, file=path, access="stream", form="unformatted", status="old")
-        read(unit) received(:4)
-        close(unit)
-        if (any(received(:4) /= [b2, b8(3:4)])) &
-            error stop "reset discarded retained bytes"
+        inquire (file=path, size=file_size)
+        if (file_size /= 4_int64) error stop "the file was not cut"
 
         call writer%reopen(path, status)
         if (.not. status%ok()) error stop status%message
-        call writer%reset(status, 16_int64)
+        call writer%truncate(16_int64, status)
         if (.not. status%ok()) error stop status%message
         call writer%close(status)
         if (.not. status%ok()) error stop status%message
-        inquire(file=path, size=file_size)
-        if (file_size /= 16_int64) error stop "reset did not grow output"
-        open(newunit=unit, file=path, access="stream", form="unformatted", status="old")
-        read(unit) received
-        close(unit)
-        if (any(received(:4) /= [b2, b8(3:4)])) &
-            error stop "growing reset discarded retained bytes"
-        if (any(received(5:) /= 0_int8)) error stop "reset extension was not zero filled"
-
-        call writer%reopen(path, status)
-        if (.not. status%ok()) error stop status%message
-        call writer%reset(status)
-        if (.not. status%ok()) error stop status%message
-        call writer%close(status)
-        if (.not. status%ok()) error stop status%message
-        inquire(file=path, size=file_size)
-        if (file_size /= 0_int64) error stop "default reset did not truncate output"
-        open(newunit=unit, file=path, status="old")
-        close(unit, status="delete")
-    end subroutine check_reset_length
+        inquire (file=path, size=file_size)
+        if (file_size /= 16_int64) error stop "the file was not extended"
+        open (newunit=unit, file=path, access="stream", form="unformatted", status="old")
+        read (unit) received
+        close (unit, status="delete")
+        if (any(received(:4) /= [b2, b8(3:4)])) error stop "written bytes differ"
+        if (any(received(5:) /= 0_int8)) error stop "the new bytes are not zero"
+    end subroutine check_length
 end program test_bytes

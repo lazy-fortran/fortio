@@ -1,6 +1,17 @@
 # Changelog
 
 ## Unreleased
+- Write HDF5 and NetCDF-4 files through one writer. `h5_writer_t` of
+  `fortio_h5write` replaces `hdf5_writer_t`, and `fortio_hdf5_writer` is gone.
+- Write values to the file as they are put instead of keeping them in memory,
+  and compress chunks on several threads.
+- Write any block of a NetCDF-4 variable and any chunk lengths.
+- Fill elements that are never written with `_FillValue` or the default fill
+  value of netCDF. They were zero.
+- Change existing HDF5 files in place. `h5_open_rw` no longer rewrites the file
+  and keeps objects, links and attributes that fortio does not write itself.
+- `h5_delete` removes groups, and `h5_copy` keeps every numeric datatype and
+  the attributes of groups.
 - Compress and decompress with fortzip, and use files and threads from
   fortstd. Both are new build dependencies.
 - Read the chunks of a dataset on several threads.

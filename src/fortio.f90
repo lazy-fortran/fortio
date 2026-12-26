@@ -5,6 +5,7 @@ module fortio
     use fortio_compression, only: calculate_crc32, compress_raw, compress_zlib, &
         decompress_zlib
     use fortio_hdf5_reader, only: hdf5_file_t, hdf5_attribute_t
+    use fortio_h5write, only: h5_writer_t
     use fortio_netcdf_classic, only: classic_file_t
     use fortio_status
     use fortio_zip, only: zip_writer_t
@@ -46,6 +47,7 @@ module fortio
         procedure :: describe => file_describe
         procedure :: list_children => file_list_children
         procedure :: get_attributes => file_get_attributes
+        procedure :: copy_object => file_copy_object
         generic :: read => read_i32_scalar, read_i32_1, read_i32_2, read_i32_3, read_i64_1, &
             read_r64_scalar, read_r64_1, read_r64_2, read_r64_3, &
             read_r64_4, read_r64_5, read_c64_1, read_c64_2, read_c64_3
@@ -130,6 +132,20 @@ contains
         end if
         call this%hdf5%get_attributes(path, attributes, status)
     end subroutine file_get_attributes
+
+    !> Adds a copy of the HDF5 object `path` as `copy` to the file of `writer`.
+    subroutine file_copy_object(this, path, writer, copy, status)
+        class(fortio_file_t), intent(inout) :: this
+        character(len=*), intent(in) :: path, copy
+        type(h5_writer_t), intent(inout) :: writer
+        type(fortio_status_t), intent(inout) :: status
+
+        if (this%format /= FORMAT_HDF5) then
+            call status%set(FORTIO_ENOTSUP, "object copying requires HDF5")
+            return
+        end if
+        call this%hdf5%copy_object(path, writer, copy, status)
+    end subroutine file_copy_object
 
     subroutine file_read_c64_1(this, path, value, status)
         class(fortio_file_t), intent(inout) :: this

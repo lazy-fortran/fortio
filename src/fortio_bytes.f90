@@ -1,7 +1,6 @@
 module fortio_bytes
     use, intrinsic :: iso_c_binding, only: c_f_pointer, c_loc
-    use, intrinsic :: iso_fortran_env, only: int8, int32, int64, real64
-    use fortio_byte_order, only: exchange, native_order
+    use, intrinsic :: iso_fortran_env, only: int8, int32, int64
     use fortio_status, only: fortio_status_t, FORTIO_EIO
     use fortstd_status, only: status_t
     use fortstd_system, only: file_t, file_map_t, file_open, file_close, file_map, file_unmap, &
@@ -21,27 +20,42 @@ module fortio_bytes
         procedure :: read_bytes => reader_read_bytes
     end type byte_reader_t
 
+    !> Writes a file at any position. Writes shorter than `DIRECT` collect in a buffer
+    !> that holds one range of the file, so that small values near each other need one
+    !> system call together.
     type, public :: byte_writer_t
         type(file_t) :: file
         logical :: opened = .false.
         integer(int64) :: position = 1_int64
+        integer(int8), allocatable, private :: buffer(:)
+        integer(int64), private :: buffer_start = 1_int64, buffered = 0_int64
     contains
         procedure :: open => writer_open
         procedure :: reopen => writer_reopen
         procedure :: close => writer_close
-        procedure :: reset => writer_reset
+        procedure :: flush => writer_flush
+        procedure :: truncate => writer_truncate
         procedure :: seek => writer_seek
-        procedure :: write_be_i32 => writer_write_be_i32
-        procedure :: write_be_r64_array => writer_write_be_r64_array
-        procedure :: write_le_r64_array => writer_write_le_r64_array
-        procedure :: write_le_c64_array => writer_write_le_c64_array
         procedure :: write_bytes => writer_write_bytes
     end type byte_writer_t
 
-    public :: decode_be_i32
+    !> Bytes that grow at the end.
+    type, public :: byte_buffer_t
+        integer(int64) :: length = 0_int64
+        integer(int8), allocatable :: bytes(:)
+    contains
+        procedure :: add => buffer_add
+        procedure :: add_text => buffer_add_text
+        procedure :: add_little => buffer_add_little
+        procedure :: add_big => buffer_add_big
+        procedure :: add_zeros => buffer_add_zeros
+        procedure :: view => buffer_view
+        procedure, private :: reserve => buffer_reserve
+    end type byte_buffer_t
 
-    !> Numbers whose byte order is exchanged at a time, small enough for the cache.
-    integer, parameter :: BLOCK = 8192
+    integer(int64), parameter :: CAPACITY = 1048576_int64, DIRECT = 262144_int64
+
+    public :: decode_be_i32
 
 contains
 
@@ -55,6 +69,7 @@ contains
         call report(status, outcome)
         this%opened = status%ok()
         this%position = 1_int64
+        this%buffered = 0_int64
     end subroutine writer_open
 
     subroutine writer_reopen(this, path, status)
@@ -71,6 +86,7 @@ contains
         call report(status, outcome)
         this%opened = status%ok()
         this%position = 1_int64
+        this%buffered = 0_int64
     end subroutine writer_reopen
 
     subroutine writer_close(this, status)
@@ -80,30 +96,38 @@ contains
 
         call status%clear()
         if (.not. this%opened) return
+        call this%flush(status)
         call file_close(this%file, outcome)
-        call report(status, outcome)
+        if (status%ok()) call report(status, outcome)
         this%opened = .false.
         this%position = 1_int64
+        this%buffered = 0_int64
+        if (allocated(this%buffer)) deallocate (this%buffer)
     end subroutine writer_close
 
-    subroutine writer_reset(this, status, length)
+    !> Hands the buffered bytes to the operating system.
+    subroutine writer_flush(this, status)
         class(byte_writer_t), intent(inout) :: this
         type(fortio_status_t), intent(inout) :: status
-        integer(int64), intent(in), optional :: length
-        type(status_t) :: outcome
-        integer(int64) :: target_length
 
         call status%clear()
-        if (.not. this%opened) then
-            call status%set(FORTIO_EIO, "cannot reset a closed file")
-            return
-        end if
-        target_length = 0_int64
-        if (present(length)) target_length = length
-        call file_resize(this%file, target_length, outcome)
+        if (this%buffered == 0) return
+        call write_at(this, this%buffer(:this%buffered), this%buffer_start, status)
+        this%buffered = 0_int64
+    end subroutine writer_flush
+
+    !> Cuts or extends the file to `length` bytes, new ones are zero.
+    subroutine writer_truncate(this, length, status)
+        class(byte_writer_t), intent(inout) :: this
+        integer(int64), intent(in) :: length
+        type(fortio_status_t), intent(inout) :: status
+        type(status_t) :: outcome
+
+        call this%flush(status)
+        if (.not. status%ok()) return
+        call file_resize(this%file, length, outcome)
         call report(status, outcome)
-        if (status%ok()) this%position = 1_int64
-    end subroutine writer_reset
+    end subroutine writer_truncate
 
     subroutine writer_seek(this, position)
         class(byte_writer_t), intent(inout) :: this
@@ -114,17 +138,44 @@ contains
 
     subroutine writer_write_bytes(this, values, status)
         class(byte_writer_t), intent(inout) :: this
+        integer(int8), contiguous, intent(in) :: values(:)
+        type(fortio_status_t), intent(inout) :: status
+        integer(int64) :: n, at
+
+        call status%clear()
+        n = size(values, kind=int64)
+        if (n == 0) return
+        at = this%position - this%buffer_start
+        if (this%buffered > 0 .and. (at < 0 .or. at > this%buffered .or. at + n > CAPACITY)) then
+            call this%flush(status)
+            if (.not. status%ok()) return
+        end if
+        if (this%buffered == 0) then
+            if (n >= DIRECT) then
+                call write_at(this, values, this%position, status)
+                if (status%ok()) this%position = this%position + n
+                return
+            end if
+            if (.not. allocated(this%buffer)) allocate (this%buffer(CAPACITY))
+            this%buffer_start = this%position
+            at = 0
+        end if
+        this%buffer(at + 1:at + n) = values
+        this%buffered = max(this%buffered, at + n)
+        this%position = this%position + n
+    end subroutine writer_write_bytes
+
+    subroutine write_at(this, values, position, status)
+        class(byte_writer_t), intent(inout) :: this
         integer(int8), contiguous, target, intent(in) :: values(:)
+        integer(int64), intent(in) :: position
         type(fortio_status_t), intent(inout) :: status
         type(status_t) :: outcome
 
-        call status%clear()
-        if (size(values) == 0) return
-        call file_write_from(this%file, this%position - 1, c_loc(values), &
-            size(values, kind=int64), outcome)
+        call file_write_from(this%file, position - 1, c_loc(values), size(values, kind=int64), &
+            outcome)
         call report(status, outcome)
-        if (status%ok()) this%position = this%position + size(values, kind=int64)
-    end subroutine writer_write_bytes
+    end subroutine write_at
 
     subroutine report(status, outcome)
         type(fortio_status_t), intent(inout) :: status
@@ -134,70 +185,88 @@ contains
         if (.not. outcome%ok()) call status%set(FORTIO_EIO, outcome%message)
     end subroutine report
 
-    subroutine writer_write_be_i32(this, value, status)
-        class(byte_writer_t), intent(inout) :: this
-        integer(int32), intent(in) :: value
-        type(fortio_status_t), intent(inout) :: status
-        integer(int8) :: bytes(4)
+    subroutine buffer_reserve(this, more)
+        class(byte_buffer_t), intent(inout) :: this
+        integer(int64), intent(in) :: more
+        integer(int8), allocatable :: grown(:)
+
+        if (.not. allocated(this%bytes)) allocate (this%bytes(max(256_int64, more)))
+        if (this%length + more <= size(this%bytes, kind=int64)) return
+        allocate (grown(2 * (this%length + more)))
+        grown(:this%length) = this%bytes(:this%length)
+        call move_alloc(grown, this%bytes)
+    end subroutine buffer_reserve
+
+    subroutine buffer_add(this, values)
+        class(byte_buffer_t), intent(inout) :: this
+        integer(int8), intent(in) :: values(:)
+
+        call this%reserve(size(values, kind=int64))
+        this%bytes(this%length + 1:this%length + size(values, kind=int64)) = values
+        this%length = this%length + size(values, kind=int64)
+    end subroutine buffer_add
+
+    subroutine buffer_add_text(this, text)
+        class(byte_buffer_t), intent(inout) :: this
+        character(len=*), intent(in) :: text
+
+        call this%add(transfer(text, 0_int8, len(text)))
+    end subroutine buffer_add_text
+
+    !> The lowest `width` bytes of `value`, the lowest first.
+    subroutine buffer_add_little(this, value, width)
+        class(byte_buffer_t), intent(inout) :: this
+        integer(int64), intent(in) :: value
+        integer, intent(in) :: width
         integer :: i
 
-        do i = 1, 4
-            bytes(i) = int(iand(ishft(value, -8*(4 - i)), int(z'ff', int32)), int8)
+        call this%reserve(int(width, int64))
+        do i = 0, width - 1
+            this%bytes(this%length + 1 + i) = byte_of(value, i)
         end do
-        call this%write_bytes(bytes, status)
-    end subroutine writer_write_be_i32
+        this%length = this%length + width
+    end subroutine buffer_add_little
 
-    subroutine writer_write_be_r64_array(this, values, status)
-        class(byte_writer_t), intent(inout) :: this
-        real(real64), contiguous, target, intent(in) :: values(:)
-        type(fortio_status_t), intent(inout) :: status
-        integer(int8), pointer, contiguous :: bytes(:)
+    !> The lowest `width` bytes of `value`, the highest first.
+    subroutine buffer_add_big(this, value, width)
+        class(byte_buffer_t), intent(inout) :: this
+        integer(int64), intent(in) :: value
+        integer, intent(in) :: width
+        integer :: i
 
-        call c_f_pointer(c_loc(values), bytes, [8_int64*size(values, kind=int64)])
-        call write_words(this, bytes, native_order(little_endian=.false.), status)
-    end subroutine writer_write_be_r64_array
-
-    !> Writes 8-byte words, with their bytes exchanged unless `native`.
-    subroutine write_words(this, bytes, native, status)
-        class(byte_writer_t), intent(inout) :: this
-        integer(int8), contiguous, intent(in) :: bytes(:)
-        logical, intent(in) :: native
-        type(fortio_status_t), intent(inout) :: status
-        integer(int8) :: exchanged(8*BLOCK)
-        integer(int64) :: first, last
-
-        if (native) then
-            call this%write_bytes(bytes, status)
-            return
-        end if
-        call status%clear()
-        do first = 1, size(bytes, kind=int64), size(exchanged)
-            last = min(first + size(exchanged) - 1, size(bytes, kind=int64))
-            call exchange(bytes(first:last), 8, exchanged(:last - first + 1))
-            call this%write_bytes(exchanged(:last - first + 1), status)
-            if (.not. status%ok()) return
+        call this%reserve(int(width, int64))
+        do i = 0, width - 1
+            this%bytes(this%length + width - i) = byte_of(value, i)
         end do
-    end subroutine write_words
+        this%length = this%length + width
+    end subroutine buffer_add_big
 
-    subroutine writer_write_le_r64_array(this, values, status)
-        class(byte_writer_t), intent(inout) :: this
-        real(real64), contiguous, target, intent(in) :: values(:)
-        type(fortio_status_t), intent(inout) :: status
-        integer(int8), pointer, contiguous :: bytes(:)
+    subroutine buffer_add_zeros(this, count)
+        class(byte_buffer_t), intent(inout) :: this
+        integer(int64), intent(in) :: count
 
-        call c_f_pointer(c_loc(values), bytes, [8_int64*size(values, kind=int64)])
-        call write_words(this, bytes, native_order(little_endian=.true.), status)
-    end subroutine writer_write_le_r64_array
+        if (count <= 0) return
+        call this%reserve(count)
+        this%bytes(this%length + 1:this%length + count) = 0_int8
+        this%length = this%length + count
+    end subroutine buffer_add_zeros
 
-    subroutine writer_write_le_c64_array(this, values, status)
-        class(byte_writer_t), intent(inout) :: this
-        complex(real64), contiguous, target, intent(in) :: values(:)
-        type(fortio_status_t), intent(inout) :: status
-        integer(int8), pointer, contiguous :: bytes(:)
+    function buffer_view(this) result(bytes)
+        class(byte_buffer_t), intent(in) :: this
+        integer(int8), allocatable :: bytes(:)
 
-        call c_f_pointer(c_loc(values), bytes, [16_int64*size(values, kind=int64)])
-        call write_words(this, bytes, native_order(little_endian=.true.), status)
-    end subroutine writer_write_le_c64_array
+        allocate (bytes(this%length))
+        if (this%length > 0) bytes = this%bytes(:this%length)
+    end function buffer_view
+
+    pure integer(int8) function byte_of(value, i)
+        integer(int64), intent(in) :: value
+        integer, intent(in) :: i
+        integer :: byte
+
+        byte = int(ibits(value, 8 * i, 8))
+        byte_of = int(byte - merge(256, 0, byte > 127), int8)
+    end function byte_of
 
     subroutine reader_open(this, path, status)
         class(byte_reader_t), intent(inout) :: this

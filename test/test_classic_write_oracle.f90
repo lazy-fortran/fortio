@@ -126,8 +126,8 @@ program test_classic_write_oracle
         if (index(line, 'mgrid_mode = "RS"') > 0) found_mode = .true.
         if (index(line, 'rank4 =') > 0) found_rank4 = .true.
         if (index(line, ':event_count = 1234567890123.') > 0) found_counter = .true.
-        if (index(line, '  0, 10, 0,') > 0) found_slice_first = .true.
-        if (index(line, '  0, 20, 0 ;') > 0) found_slice_second = .true.
+        if (index(line, '  _, 10, _,') > 0) found_slice_first = .true.
+        if (index(line, '  _, 20, _ ;') > 0) found_slice_second = .true.
         if (index(line, '  1, 2, 3,') > 0) found_int_matrix_first = .true.
         if (index(line, '  4, 5, 6 ;') > 0) found_int_matrix_second = .true.
         if (index(line, 'flags = -1, 0, 1') > 0) found_flags = .true.

@@ -1,10 +1,11 @@
 program test_hdf5_deflate
-    use, intrinsic :: iso_fortran_env, only: int32, real64
-    use fortio_hdf5_writer, only: hdf5_writer_t
+    use, intrinsic :: iso_fortran_env, only: int32, int64, real64
+    use fortio_h5write, only: h5_writer_t
     use fortio_status, only: fortio_status_t
+    use fortio_string, only: string
     implicit none
 
-    type(hdf5_writer_t) :: writer
+    type(h5_writer_t) :: writer
     type(fortio_status_t) :: status
     real(real64) :: values(64, 32)
     integer(int32) :: particle(64), timestep(32)
@@ -25,23 +26,18 @@ program test_hdf5_deflate
 
     call writer%create(trim(path), status)
     if (.not. status%ok()) error stop status%message
-    call writer%add_i32_1("particle", particle, status)
+    call writer%write("particle", particle, status)
     if (.not. status%ok()) error stop status%message
-    call writer%mark_dimension_scale("particle", status)
+    call writer%coordinate("particle", status)
     if (.not. status%ok()) error stop status%message
-    call writer%add_i32_attribute("particle", "_Netcdf4Dimid", [0_int32], status)
+    call writer%write("timestep", timestep, status)
     if (.not. status%ok()) error stop status%message
-    call writer%add_i32_1("timestep", timestep, status)
+    call writer%coordinate("timestep", status)
     if (.not. status%ok()) error stop status%message
-    call writer%mark_dimension_scale("timestep", status)
+    call writer%set_deflate(4, shuffle=.true.)
+    call writer%write("field", [values], status, dims=[32_int64, 64_int64])
     if (.not. status%ok()) error stop status%message
-    call writer%add_i32_attribute("timestep", "_Netcdf4Dimid", [1_int32], status)
-    if (.not. status%ok()) error stop status%message
-    call writer%add_r64_2("field", values, status)
-    if (.not. status%ok()) error stop status%message
-    call writer%set_dimension_list("field", ["particle", "timestep"], status)
-    if (.not. status%ok()) error stop status%message
-    call writer%set_deflate("field", .true., 4, status)
+    call writer%attach_scales("field", [string("timestep"), string("particle")], status)
     if (.not. status%ok()) error stop status%message
     call writer%close(status)
     if (.not. status%ok()) error stop status%message

@@ -1,9 +1,9 @@
 module hdf5_tools
     use, intrinsic :: iso_c_binding, only: c_int, c_null_char, c_size_t
     use, intrinsic :: iso_fortran_env, only: int32, int64, real32, real64
-    use fortio, only: fortio_file_t, hdf5_attribute_t
-    use fortio_hdf5_writer, only: hdf5_writer_t
-    use fortio_status, only: fortio_status_t, FORTIO_ENOTSUP, FORTIO_ETYPE
+    use fortio, only: fortio_file_t
+    use fortio_h5write, only: h5_writer_t
+    use fortio_status, only: fortio_status_t, FORTIO_ETYPE
     use fortstd_system, only: file_exists
     use fortio_locks, only: handle_table_lock, handle_table_unlock, &
         write_session_lock, write_session_unlock
@@ -32,7 +32,7 @@ module hdf5_tools
         real(real64), allocatable :: matrix_r64(:, :)
     end type unlimited_buffer_t
     type(fortio_file_t), save :: files(MAX_OPEN_FILES)
-    type(hdf5_writer_t), save :: writers(MAX_OPEN_FILES)
+    type(h5_writer_t), save :: writers(MAX_OPEN_FILES)
     logical, save :: in_use(MAX_OPEN_FILES) = .false.
     integer, save :: handle_mode(MAX_OPEN_FILES) = 0
     integer, save :: root_slot(MAX_OPEN_FILES) = 0
@@ -43,16 +43,12 @@ module hdf5_tools
     character(len=1024), save :: handle_prefix(MAX_OPEN_FILES) = ""
     type(unlimited_buffer_t), save :: unlimited_buffers(MAX_OPEN_FILES)
     logical, save, public :: h5overwrite = .false.
-    ! Retained for source compatibility with applications that used the
-    ! deferred-writer optimization.  h5_close still checkpoints and closes
-    ! the file; the writer state remains available for a same-process reopen.
+    ! These two change nothing. Values go to the file as they are added, and a file that
+    ! is opened again keeps the place of what it holds.
     logical, save, public :: h5_defer_close = .false.
-    ! When enabled, the first open_rw of an existing path starts a fresh image
-    ! instead of loading every existing dataset into the writer.
-    logical, save, public :: h5_truncate_existing = .false.
-    ! When enabled, new dataset payloads are written directly to the output
-    ! file instead of being retained in the deferred writer image.
     logical, save, public :: h5_stream_write = .false.
+    ! When enabled, h5_open_rw replaces an existing file, unless this process wrote it.
+    logical, save, public :: h5_truncate_existing = .false.
 
     interface h5_get
         module procedure h5_get_int
@@ -139,7 +135,6 @@ contains
 
     subroutine h5_deinit()
         integer :: slot
-        type(fortio_status_t) :: status
 
         do slot = 1, MAX_OPEN_FILES
             if (.not. in_use(slot) .or. .not. root_handle(slot)) cycle
@@ -147,13 +142,6 @@ contains
             if (handle_mode(slot) == MODE_WRITE) &
                 call write_session_unlock(write_lock_token(slot))
             call invalidate_root(slot)
-        end do
-        do slot = 1, MAX_OPEN_FILES
-            if (in_use(slot)) cycle
-            if (.not. allocated(writers(slot)%path)) cycle
-            if (.not. writers(slot)%pending_flush) cycle
-            call writers(slot)%flush(status)
-            call require_ok(status)
         end do
         call clear_nonpersistent_handles()
     end subroutine h5_deinit
@@ -175,21 +163,12 @@ contains
         character(len=*), intent(in) :: filename
         integer(HID_T), intent(out) :: h5id
         integer, intent(in), optional :: opt_fileformat_version
-        type(fortio_status_t) :: status
         integer :: slot
         integer(c_int) :: lock_token
-        integer :: fileformat_version
 
         lock_token = write_session_lock(trim(filename)//c_null_char)
         slot = allocate_handle()
-        call writers(slot)%create(trim(filename), status, h5_stream_write)
-        call require_ok(status)
-        fileformat_version = 1
-        if (present(opt_fileformat_version)) fileformat_version = opt_fileformat_version
-        call writers(slot)%add_i32_scalar("version", int(fileformat_version, int32), status)
-        call require_ok(status)
-        call checkpoint_stream_writer(slot, status)
-        call require_ok(status)
+        call create_file(slot, filename, opt_fileformat_version)
         call set_root_handle(slot, MODE_WRITE)
         write_lock_token(slot) = lock_token
         h5id = int(slot, HID_T)
@@ -202,122 +181,67 @@ contains
         type(fortio_status_t) :: status
         integer :: slot
         integer(c_int) :: lock_token
-        integer :: fileformat_version
 
         lock_token = write_session_lock(trim(filename)//c_null_char)
-        ! A writer may have been closed in this process while retaining its
-        ! in-memory image. Check that state before the filesystem so repeated
-        ! open_rw calls do not reread the complete file.
-        slot = 0
-        if (h5_defer_close) slot = persistent_writer_slot(trim(filename))
-        if (slot > 0) then
-            call writers(slot)%reopen(trim(filename), status)
-            call require_ok(status)
-            call set_root_handle(slot, MODE_WRITE)
-            write_lock_token(slot) = lock_token
-            h5id = int(slot, HID_T)
-            return
-        end if
-        if (.not. file_exists(trim(filename))) then
+        slot = reopened_slot(filename)
+        if (slot == 0) then
             slot = allocate_handle()
-            call writers(slot)%create(trim(filename), status, h5_stream_write)
-            call require_ok(status)
-            fileformat_version = 1
-            if (present(opt_fileformat_version)) fileformat_version = opt_fileformat_version
-            call writers(slot)%add_i32_scalar("version", int(fileformat_version, int32), status)
-            call require_ok(status)
-            call checkpoint_stream_writer(slot, status)
-            call require_ok(status)
-            call set_root_handle(slot, MODE_WRITE)
-            write_lock_token(slot) = lock_token
-            h5id = int(slot, HID_T)
-            return
+            if (h5_truncate_existing .or. .not. file_exists(trim(filename))) then
+                call create_file(slot, filename, opt_fileformat_version)
+            else
+                call writers(slot)%open(trim(filename), status)
+                call require_ok(status)
+            end if
         end if
-        ! A writer that was closed in this process already owns the complete
-        ! file image. Reuse it instead of reading and copying the whole file
-        ! for every close/reopen update.
-        slot = persistent_writer_slot(trim(filename))
-        if (slot > 0) then
-            call files(slot)%open(trim(filename), status)
-            call require_ok(status)
-            call writers(slot)%reopen(trim(filename), status)
-            call require_ok(status)
-            call set_root_handle(slot, MODE_WRITE)
-            write_lock_token(slot) = lock_token
-            read_shadow_open(slot) = .true.
-            h5id = int(slot, HID_T)
-            return
-        end if
-        if (h5_truncate_existing) then
-            slot = allocate_handle()
-            call writers(slot)%create(trim(filename), status, h5_stream_write)
-            call require_ok(status)
-            fileformat_version = 1
-            if (present(opt_fileformat_version)) fileformat_version = opt_fileformat_version
-            call writers(slot)%add_i32_scalar("version", int(fileformat_version, int32), status)
-            call require_ok(status)
-            call checkpoint_stream_writer(slot, status)
-            call require_ok(status)
-            call set_root_handle(slot, MODE_WRITE)
-            write_lock_token(slot) = lock_token
-            h5id = int(slot, HID_T)
-            return
-        end if
-        slot = allocate_handle()
-        call files(slot)%open(trim(filename), status)
-        call require_ok(status)
-        ! Copying an existing image must retain the conventional in-memory
-        ! writer: a streaming create would truncate the source before copy.
-        call writers(slot)%create(trim(filename), status, .false.)
-        call require_ok(status)
         call set_root_handle(slot, MODE_WRITE)
         write_lock_token(slot) = lock_token
-        call copy_object(slot, "", slot, "")
-        read_shadow_open(slot) = .true.
         h5id = int(slot, HID_T)
     end subroutine h5_open_rw
 
-    integer function persistent_writer_slot(path) result(slot)
-        character(len=*), intent(in) :: path
-        integer :: candidate
+    !> A new file is complete from the start, also if the program ends without h5_close.
+    subroutine create_file(slot, filename, version)
+        integer, intent(in) :: slot
+        character(len=*), intent(in) :: filename
+        integer, intent(in), optional :: version
+        type(fortio_status_t) :: status
+        integer(int32) :: number
 
-        slot = 0
+        number = 1
+        if (present(version)) number = int(version, int32)
+        call writers(slot)%create(trim(filename), status)
+        call require_ok(status)
+        call writers(slot)%write("version", [number], status, dims=[integer(int64) ::])
+        call require_ok(status)
+        call writers(slot)%flush(status)
+        call require_ok(status)
+    end subroutine create_file
+
+    !> The slot whose writer closed the file `path` and still knows what is in it, or 0.
+    integer function reopened_slot(path) result(slot)
+        character(len=*), intent(in) :: path
+
         call handle_table_lock()
-        do candidate = 1, MAX_OPEN_FILES
-            if (in_use(candidate)) cycle
-            if (.not. allocated(writers(candidate)%path)) cycle
-            if (writers(candidate)%opened) cycle
-            if (trim(writers(candidate)%path) /= trim(path)) cycle
-            in_use(candidate) = .true.
-            slot = candidate
+        do slot = 1, MAX_OPEN_FILES
+            if (in_use(slot)) cycle
+            if (.not. writers(slot)%reopen(trim(path))) cycle
+            in_use(slot) = .true.
             exit
         end do
         call handle_table_unlock()
-    end function persistent_writer_slot
+        if (slot > MAX_OPEN_FILES) slot = 0
+    end function reopened_slot
 
     subroutine h5_close(h5id)
         integer(HID_T), intent(inout) :: h5id
         integer :: slot
         logical :: writing
         integer(c_int) :: lock_token
-        type(fortio_status_t) :: status
 
         slot = require_id(h5id)
         if (.not. root_handle(slot)) error stop "h5_close requires a file identifier"
         writing = handle_mode(slot) == MODE_WRITE
         lock_token = write_lock_token(slot)
-        if (writing .and. h5_defer_close .and. .not. writers(slot)%streaming) then
-            call flush_unlimited_buffers(slot)
-            if (read_shadow_open(slot)) then
-                call files(slot)%close(status)
-                call require_ok(status)
-                read_shadow_open(slot) = .false.
-            end if
-            call writers(slot)%suspend(status)
-            call require_ok(status)
-        else
-            call close_root(slot)
-        end if
+        call close_root(slot)
         call invalidate_root(slot)
         if (writing) call write_session_unlock(lock_token)
         h5id = -1_HID_T
@@ -334,7 +258,7 @@ contains
         slot = require_mode(h5id, MODE_WRITE)
         root = root_slot(slot)
         path = joined_path(slot, grpname)
-        call writers(root)%define_group(path, status)
+        call writers(root)%create_group(path, status)
         call require_ok(status)
         write_dirty(root) = .true.
         group_slot = allocate_handle()
@@ -368,193 +292,27 @@ contains
     subroutine h5_delete(h5id, dataset)
         integer(HID_T), intent(in) :: h5id
         character(len=*), intent(in) :: dataset
-        type(fortio_status_t) :: status
         integer :: slot
 
         slot = require_mode(h5id, MODE_WRITE)
-        call writers(root_slot(slot))%remove_dataset(joined_path(slot, dataset), status)
-        call require_ok(status)
+        call remove(root_slot(slot), joined_path(slot, dataset))
         write_dirty(root_slot(slot)) = .true.
     end subroutine h5_delete
 
     subroutine h5_copy(source_id, source_path, destination_id, destination_path)
         integer(HID_T), intent(in) :: source_id, destination_id
         character(len=*), intent(in) :: source_path, destination_path
+        type(fortio_status_t) :: status
         integer :: source_slot, destination_slot
 
         source_slot = require_readable(source_id)
         destination_slot = require_mode(destination_id, MODE_WRITE)
-        call copy_object(root_slot(source_slot), joined_path(source_slot, source_path), &
-            root_slot(destination_slot), &
-            joined_path(destination_slot, destination_path))
+        call files(root_slot(source_slot))%copy_object(joined_path(source_slot, source_path), &
+            writers(root_slot(destination_slot)), &
+            joined_path(destination_slot, destination_path), status)
+        call require_ok(status)
         write_dirty(root_slot(destination_slot)) = .true.
     end subroutine h5_copy
-
-    recursive subroutine copy_object(source_root, source_path, destination_root, &
-            destination_path)
-        integer, intent(in) :: source_root, destination_root
-        character(len=*), intent(in) :: source_path, destination_path
-        type(fortio_status_t) :: status
-        character(len=:), allocatable :: names(:)
-        character(len=:), allocatable :: child_source, child_destination
-        logical, allocatable :: group_flags(:)
-        logical :: is_group
-        integer(int64), allocatable :: dimensions(:)
-        integer :: type_class, element_size, i
-
-        call files(source_root)%describe(source_path, is_group, type_class, dimensions, status, &
-            element_size)
-        call require_ok(status)
-        if (.not. is_group) then
-            call copy_dataset(source_root, source_path, destination_root, &
-                destination_path, type_class, element_size, size(dimensions))
-            return
-        end if
-        if (len_trim(destination_path) > 0 .and. trim(destination_path) /= "/") then
-            call writers(destination_root)%define_group(destination_path, status)
-            call require_ok(status)
-        end if
-        call files(source_root)%list_children(source_path, names, group_flags, status)
-        call require_ok(status)
-        do i = 1, size(names)
-            child_source = append_path(source_path, trim(names(i)))
-            child_destination = append_path(destination_path, trim(names(i)))
-            call copy_object(source_root, child_source, destination_root, child_destination)
-        end do
-    end subroutine copy_object
-
-    subroutine copy_dataset(source_root, source_path, destination_root, destination_path, &
-            type_class, element_size, rank)
-        integer, intent(in) :: source_root, destination_root, type_class, element_size, rank
-        character(len=*), intent(in) :: source_path, destination_path
-        type(fortio_status_t) :: status
-        integer(int32) :: i0
-        integer(int32), allocatable :: i1(:), i2(:, :), i3(:, :, :)
-        integer(int64), allocatable :: i64_1(:)
-        real(real64) :: r0
-        real(real64), allocatable :: r1(:), r2(:, :), r3(:, :, :)
-        real(real64), allocatable :: r4(:, :, :, :), r5(:, :, :, :, :)
-        real(real32), allocatable :: r32_1(:)
-        complex(real64), allocatable :: c1(:), c2(:, :), c3(:, :, :)
-        character(len=:), allocatable :: text
-        type(hdf5_attribute_t), allocatable :: attributes(:)
-        integer :: attribute_index
-
-        select case (type_class)
-        case (0)
-            if (element_size == 8 .and. rank == 1) then
-                call files(source_root)%read(source_path, i64_1, status)
-                if (status%ok()) call writers(destination_root)%add_i64_1( &
-                    destination_path, i64_1, status)
-                call require_ok(status)
-                return
-            end if
-            select case (rank)
-            case (0)
-                call files(source_root)%read_i32_scalar(source_path, i0, status)
-                if (status%ok()) call writers(destination_root)%add_i32_scalar( &
-                    destination_path, i0, status)
-            case (1)
-                call files(source_root)%read_i32_1(source_path, i1, status)
-                if (status%ok()) call writers(destination_root)%add_i32_1( &
-                    destination_path, i1, status)
-            case (2)
-                call files(source_root)%read_i32_2(source_path, i2, status)
-                if (status%ok()) call writers(destination_root)%add_i32_2( &
-                    destination_path, i2, status)
-            case (3)
-                call files(source_root)%read_i32_3(source_path, i3, status)
-                if (status%ok()) call writers(destination_root)%add_i32_3( &
-                    destination_path, i3, status)
-            case default
-                call status%set(FORTIO_ENOTSUP, "integer HDF5 copy rank is not supported")
-            end select
-        case (1)
-            if (element_size == 4 .and. rank == 1) then
-                call files(source_root)%read_r64_1(source_path, r1, status)
-                if (status%ok()) then
-                    r32_1 = real(r1, real32)
-                    call writers(destination_root)%add_r32_1(destination_path, r32_1, status)
-                end if
-            else
-                select case (rank)
-                case (0)
-                    call files(source_root)%read_r64_scalar(source_path, r0, status)
-                    if (status%ok()) call writers(destination_root)%add_r64_scalar( &
-                        destination_path, r0, status)
-                case (1)
-                    call files(source_root)%read_r64_1(source_path, r1, status)
-                    if (status%ok()) call writers(destination_root)%add_r64_1( &
-                        destination_path, r1, status)
-                case (2)
-                    call files(source_root)%read_r64_2(source_path, r2, status)
-                    if (status%ok()) call writers(destination_root)%add_r64_2( &
-                        destination_path, r2, status)
-                case (3)
-                    call files(source_root)%read_r64_3(source_path, r3, status)
-                    if (status%ok()) call writers(destination_root)%add_r64_3( &
-                        destination_path, r3, status)
-                case (4)
-                    call files(source_root)%read_r64_4(source_path, r4, status)
-                    if (status%ok()) call writers(destination_root)%add_r64_4( &
-                        destination_path, r4, status)
-                case (5)
-                    call files(source_root)%read_r64_5(source_path, r5, status)
-                    if (status%ok()) call writers(destination_root)%add_r64_5( &
-                        destination_path, r5, status)
-                case default
-                    call status%set(FORTIO_ENOTSUP, "real HDF5 copy rank is not supported")
-                end select
-            end if
-        case (3)
-            call files(source_root)%read_text_scalar(source_path, text, status)
-            if (status%ok()) call writers(destination_root)%add_text_scalar( &
-                destination_path, text, status)
-        case (6)
-            select case (rank)
-            case (1)
-                call files(source_root)%read_c64_1(source_path, c1, status)
-                if (status%ok()) call writers(destination_root)%add_c64_1( &
-                    destination_path, c1, status)
-            case (2)
-                call files(source_root)%read_c64_2(source_path, c2, status)
-                if (status%ok()) call writers(destination_root)%add_c64_2( &
-                    destination_path, c2, status)
-            case (3)
-                call files(source_root)%read_c64_3(source_path, c3, status)
-                if (status%ok()) call writers(destination_root)%add_c64_3( &
-                    destination_path, c3, status)
-            case default
-                call status%set(FORTIO_ENOTSUP, "complex HDF5 copy rank is not supported")
-            end select
-        case default
-            call status%set(FORTIO_ENOTSUP, "HDF5 copy datatype is not supported")
-        end select
-        call require_ok(status)
-        call files(source_root)%get_attributes(source_path, attributes, status)
-        call require_ok(status)
-        do attribute_index = 1, size(attributes)
-            if (allocated(attributes(attribute_index)%values_i32)) then
-                call writers(destination_root)%add_i32_attribute(destination_path, &
-                    attributes(attribute_index)%name, &
-                    attributes(attribute_index)%values_i32, status)
-            else if (allocated(attributes(attribute_index)%values_r64)) then
-                if (size(attributes(attribute_index)%values_r64) /= 1) then
-                    call status%set(FORTIO_ENOTSUP, &
-                        "real vector HDF5 attributes are not required")
-                else
-                    call writers(destination_root)%add_r64_attribute(destination_path, &
-                        attributes(attribute_index)%name, &
-                        attributes(attribute_index)%values_r64(1), status)
-                end if
-            else if (allocated(attributes(attribute_index)%value_text)) then
-                call writers(destination_root)%add_text_attribute(destination_path, &
-                    attributes(attribute_index)%name, &
-                    attributes(attribute_index)%value_text, status)
-            end if
-            call require_ok(status)
-        end do
-    end subroutine copy_dataset
 
     subroutine h5_define_unlimited_array(h5id, dataset, type_id, dataset_id)
         integer(HID_T), intent(in) :: h5id
@@ -571,7 +329,7 @@ contains
         root_handle(slot) = .false.
         write_lock_token(slot) = -1_c_int
         unlimited_buffers(slot)%path = joined_path(int(h5id), dataset)
-        unlimited_buffers(slot)%file_path = writers(root)%path
+        unlimited_buffers(slot)%file_path = writers(root)%file%path
         unlimited_buffers(slot)%type_code = int(type_id)
         unlimited_buffers(slot)%dirty = .true.
         select case (unlimited_buffers(slot)%type_code)
@@ -606,7 +364,7 @@ contains
         root_slot(slot) = root
         root_handle(slot) = .false.
         unlimited_buffers(slot)%path = joined_path(int(h5id), dataset)
-        unlimited_buffers(slot)%file_path = writers(root)%path
+        unlimited_buffers(slot)%file_path = writers(root)%file%path
         unlimited_buffers(slot)%type_code = UNLIMITED_DOUBLE
         unlimited_buffers(slot)%dirty = .true.
         if (unlimited_dimension == 1) then
@@ -1005,7 +763,7 @@ contains
             call files(root_slot(slot))%exists(joined_path(slot, name_obj), exists, status)
             call require_ok(status)
         else if (handle_mode(slot) == MODE_WRITE) then
-            exists = writers(root_slot(slot))%object_exists(joined_path(slot, name_obj))
+            exists = writers(root_slot(slot))%exists(joined_path(slot, name_obj))
         else
             error stop "fortio HDF5 identifier has wrong mode"
         end if
@@ -1051,7 +809,7 @@ contains
                 path = path(:separator - 1)
             end if
         end if
-        call writers(root_slot(slot))%define_group(joined_path(slot, path), status)
+        call writers(root_slot(slot))%create_group(joined_path(slot, path), status)
         call require_ok(status)
     end subroutine h5_create_parent_groups
 
@@ -1127,14 +885,10 @@ contains
         character(len=*), intent(in) :: dataset
         integer, intent(in) :: value
         character(len=*), intent(in), optional :: comment, unit
-        type(fortio_status_t) :: status
         integer :: slot
 
         slot = require_mode(h5id, MODE_WRITE)
-        call prepare_overwrite(slot, dataset)
-        call writers(root_slot(slot))%add_i32_scalar(joined_path(slot, dataset), &
-            int(value, int32), status)
-        call require_ok(status)
+        call add_i32(slot, dataset, [int(value, int32)], shape(value))
         call add_common_attributes(slot, dataset, comment, unit)
     end subroutine h5_add_int
 
@@ -1151,13 +905,10 @@ contains
         integer(HID_T), intent(in) :: h5id
         character(len=*), intent(in) :: dataset, value
         character(len=*), intent(in), optional :: comment, unit
-        type(fortio_status_t) :: status
         integer :: slot
 
         slot = require_mode(h5id, MODE_WRITE)
-        call prepare_overwrite(slot, dataset)
-        call writers(root_slot(slot))%add_text_scalar(joined_path(slot, dataset), value, status)
-        call require_ok(status)
+        call add_text(slot, dataset, value)
         call add_common_attributes(slot, dataset, comment, unit)
     end subroutine h5_add_string
 
@@ -1202,14 +953,11 @@ contains
         integer(int64), intent(in) :: value(:)
         integer, intent(in) :: lbounds(:), ubounds(:)
         character(len=*), intent(in), optional :: comment, unit
-        type(fortio_status_t) :: status
         integer :: slot
 
         call require_bounds(shape(value), lbounds, ubounds)
         slot = require_mode(h5id, MODE_WRITE)
-        call prepare_overwrite(slot, dataset)
-        call writers(root_slot(slot))%add_i64_1(joined_path(slot, dataset), value, status)
-        call require_ok(status)
+        call add_i64(slot, dataset, value, shape(value))
         call add_bounds_attributes(slot, dataset, lbounds, ubounds)
         call add_common_attributes(slot, dataset, comment, unit)
     end subroutine h5_add_i64_1_bounds
@@ -1219,13 +967,10 @@ contains
         character(len=*), intent(in) :: dataset
         integer(int64), intent(in) :: value(:)
         character(len=*), intent(in), optional :: comment, unit
-        type(fortio_status_t) :: status
         integer :: slot
 
         slot = require_mode(h5id, MODE_WRITE)
-        call prepare_overwrite(slot, dataset)
-        call writers(root_slot(slot))%add_i64_1(joined_path(slot, dataset), value, status)
-        call require_ok(status)
+        call add_i64(slot, dataset, value, shape(value))
         call add_bounds_attributes(slot, dataset, lbound(value), ubound(value))
         call add_common_attributes(slot, dataset, comment, unit)
     end subroutine h5_add_i64_1_nobounds
@@ -1234,15 +979,10 @@ contains
         integer(HID_T), intent(in) :: h5id
         character(len=*), intent(in) :: dataset
         integer, intent(in) :: value(:)
-        type(fortio_status_t) :: status
-        integer(int32), allocatable :: converted(:)
         integer :: slot
 
         slot = require_mode(h5id, MODE_WRITE)
-        call prepare_overwrite(slot, dataset)
-        converted = int(value, int32)
-        call writers(root_slot(slot))%add_i32_1(joined_path(slot, dataset), converted, status)
-        call require_ok(status)
+        call add_i32(slot, dataset, int(value, int32), shape(value))
     end subroutine add_int_1
 
     subroutine h5_add_int_2_bounds(h5id, dataset, value, lbounds, ubounds, comment, unit)
@@ -1284,15 +1024,10 @@ contains
         integer(HID_T), intent(in) :: h5id
         character(len=*), intent(in) :: dataset
         integer, intent(in) :: value(:, :)
-        type(fortio_status_t) :: status
-        integer(int32), allocatable :: converted(:, :)
         integer :: slot
 
         slot = require_mode(h5id, MODE_WRITE)
-        call prepare_overwrite(slot, dataset)
-        converted = int(value, int32)
-        call writers(root_slot(slot))%add_i32_2(joined_path(slot, dataset), converted, status)
-        call require_ok(status)
+        call add_i32(slot, dataset, int(value, int32), shape(value))
     end subroutine add_int_2
 
     subroutine h5_add_int_3_bounds(h5id, dataset, value, lbounds, ubounds, comment, unit)
@@ -1300,16 +1035,11 @@ contains
         character(len=*), intent(in) :: dataset
         integer, intent(in) :: value(:, :, :), lbounds(:), ubounds(:)
         character(len=*), intent(in), optional :: comment, unit
-        type(fortio_status_t) :: status
-        integer(int32), allocatable :: converted(:, :, :)
         integer :: slot
 
         call require_bounds(shape(value), lbounds, ubounds)
         slot = require_mode(h5id, MODE_WRITE)
-        call prepare_overwrite(slot, dataset)
-        converted = int(value, int32)
-        call writers(root_slot(slot))%add_i32_3(joined_path(slot, dataset), converted, status)
-        call require_ok(status)
+        call add_i32(slot, dataset, int(value, int32), shape(value))
         call add_bounds_attributes(slot, dataset, lbounds, ubounds)
         call add_common_attributes(slot, dataset, comment, unit)
     end subroutine h5_add_int_3_bounds
@@ -1320,13 +1050,10 @@ contains
         real(real64), intent(in) :: value
         character(len=*), intent(in), optional :: comment, unit
         real(real64), intent(in), optional :: accuracy
-        type(fortio_status_t) :: status
         integer :: slot
 
         slot = require_mode(h5id, MODE_WRITE)
-        call prepare_overwrite(slot, dataset)
-        call writers(root_slot(slot))%add_r64_scalar(joined_path(slot, dataset), value, status)
-        call require_ok(status)
+        call add_r64(slot, dataset, [value], shape(value))
         call add_common_attributes(slot, dataset, comment, unit)
         call add_accuracy_attribute(slot, dataset, accuracy)
     end subroutine h5_add_double_0
@@ -1339,14 +1066,11 @@ contains
         integer, intent(in) :: lbounds(:), ubounds(:)
         character(len=*), intent(in), optional :: comment, unit
         real(real64), intent(in), optional :: accuracy
-        type(fortio_status_t) :: status
         integer :: slot
 
         call require_bounds(shape(value), lbounds, ubounds)
         slot = require_mode(h5id, MODE_WRITE)
-        call prepare_overwrite(slot, dataset)
-        call writers(root_slot(slot))%add_c64_1(joined_path(slot, dataset), value, status)
-        call require_ok(status)
+        call add_c64(slot, dataset, value, shape(value))
         call add_bounds_attributes(slot, dataset, lbounds, ubounds)
         call add_common_attributes(slot, dataset, comment, unit)
         call add_accuracy_attribute(slot, dataset, accuracy)
@@ -1360,14 +1084,11 @@ contains
         integer, intent(in) :: lbounds(:), ubounds(:)
         character(len=*), intent(in), optional :: comment, unit
         real(real64), intent(in), optional :: accuracy
-        type(fortio_status_t) :: status
         integer :: slot
 
         call require_bounds(shape(value), lbounds, ubounds)
         slot = require_mode(h5id, MODE_WRITE)
-        call prepare_overwrite(slot, dataset)
-        call writers(root_slot(slot))%add_c64_2(joined_path(slot, dataset), value, status)
-        call require_ok(status)
+        call add_c64(slot, dataset, value, shape(value))
         call add_bounds_attributes(slot, dataset, lbounds, ubounds)
         call add_common_attributes(slot, dataset, comment, unit)
         call add_accuracy_attribute(slot, dataset, accuracy)
@@ -1381,14 +1102,11 @@ contains
         integer, intent(in) :: lbounds(:), ubounds(:)
         character(len=*), intent(in), optional :: comment, unit
         real(real64), intent(in), optional :: accuracy
-        type(fortio_status_t) :: status
         integer :: slot
 
         call require_bounds(shape(value), lbounds, ubounds)
         slot = require_mode(h5id, MODE_WRITE)
-        call prepare_overwrite(slot, dataset)
-        call writers(root_slot(slot))%add_c64_3(joined_path(slot, dataset), value, status)
-        call require_ok(status)
+        call add_c64(slot, dataset, value, shape(value))
         call add_bounds_attributes(slot, dataset, lbounds, ubounds)
         call add_common_attributes(slot, dataset, comment, unit)
         call add_accuracy_attribute(slot, dataset, accuracy)
@@ -1416,14 +1134,11 @@ contains
         real(real32), intent(in) :: value(:)
         integer, intent(in) :: lbounds(:), ubounds(:)
         character(len=*), intent(in), optional :: comment, unit
-        type(fortio_status_t) :: status
         integer :: slot
 
         call require_bounds(shape(value), lbounds, ubounds)
         slot = require_mode(h5id, MODE_WRITE)
-        call prepare_overwrite(slot, dataset)
-        call writers(root_slot(slot))%add_r32_1(joined_path(slot, dataset), value, status)
-        call require_ok(status)
+        call add_r32(slot, dataset, value, shape(value))
         call add_bounds_attributes(slot, dataset, lbounds, ubounds)
         call add_common_attributes(slot, dataset, comment, unit)
     end subroutine h5_add_float_1
@@ -1457,13 +1172,10 @@ contains
         integer(HID_T), intent(in) :: h5id
         character(len=*), intent(in) :: dataset
         real(real64), intent(in) :: value(:)
-        type(fortio_status_t) :: status
         integer :: slot
 
         slot = require_mode(h5id, MODE_WRITE)
-        call prepare_overwrite(slot, dataset)
-        call writers(root_slot(slot))%add_r64_1(joined_path(slot, dataset), value, status)
-        call require_ok(status)
+        call add_r64(slot, dataset, value, shape(value))
     end subroutine add_double_1
 
     subroutine h5_add_double_2(h5id, dataset, value, lbounds, ubounds, comment, unit, accuracy)
@@ -1473,14 +1185,11 @@ contains
         integer, intent(in) :: lbounds(:), ubounds(:)
         character(len=*), intent(in), optional :: comment, unit
         real(real64), intent(in), optional :: accuracy
-        type(fortio_status_t) :: status
         integer :: slot
 
         call require_bounds(shape(value), lbounds, ubounds)
         slot = require_mode(h5id, MODE_WRITE)
-        call prepare_overwrite(slot, dataset)
-        call writers(root_slot(slot))%add_r64_2(joined_path(slot, dataset), value, status)
-        call require_ok(status)
+        call add_r64(slot, dataset, value, shape(value))
         call add_bounds_attributes(slot, dataset, lbounds, ubounds)
         call add_common_attributes(slot, dataset, comment, unit)
         call add_accuracy_attribute(slot, dataset, accuracy)
@@ -1493,14 +1202,11 @@ contains
         integer, intent(in) :: lbounds(:), ubounds(:)
         character(len=*), intent(in), optional :: comment, unit
         real(real64), intent(in), optional :: accuracy
-        type(fortio_status_t) :: status
         integer :: slot
 
         call require_bounds(shape(value), lbounds, ubounds)
         slot = require_mode(h5id, MODE_WRITE)
-        call prepare_overwrite(slot, dataset)
-        call writers(root_slot(slot))%add_r64_3(joined_path(slot, dataset), value, status)
-        call require_ok(status)
+        call add_r64(slot, dataset, value, shape(value))
         call add_bounds_attributes(slot, dataset, lbounds, ubounds)
         call add_common_attributes(slot, dataset, comment, unit)
         call add_accuracy_attribute(slot, dataset, accuracy)
@@ -1513,14 +1219,11 @@ contains
         integer, intent(in) :: lbounds(:), ubounds(:)
         character(len=*), intent(in), optional :: comment, unit
         real(real64), intent(in), optional :: accuracy
-        type(fortio_status_t) :: status
         integer :: slot
 
         call require_bounds(shape(value), lbounds, ubounds)
         slot = require_mode(h5id, MODE_WRITE)
-        call prepare_overwrite(slot, dataset)
-        call writers(root_slot(slot))%add_r64_4(joined_path(slot, dataset), value, status)
-        call require_ok(status)
+        call add_r64(slot, dataset, value, shape(value))
         call add_bounds_attributes(slot, dataset, lbounds, ubounds)
         call add_common_attributes(slot, dataset, comment, unit)
         call add_accuracy_attribute(slot, dataset, accuracy)
@@ -1533,14 +1236,11 @@ contains
         integer, intent(in) :: lbounds(:), ubounds(:)
         character(len=*), intent(in), optional :: comment, unit
         real(real64), intent(in), optional :: accuracy
-        type(fortio_status_t) :: status
         integer :: slot
 
         call require_bounds(shape(value), lbounds, ubounds)
         slot = require_mode(h5id, MODE_WRITE)
-        call prepare_overwrite(slot, dataset)
-        call writers(root_slot(slot))%add_r64_5(joined_path(slot, dataset), value, status)
-        call require_ok(status)
+        call add_r64(slot, dataset, value, shape(value))
         call add_bounds_attributes(slot, dataset, lbounds, ubounds)
         call add_common_attributes(slot, dataset, comment, unit)
         call add_accuracy_attribute(slot, dataset, accuracy)
@@ -1611,7 +1311,7 @@ contains
             if (.not. in_use(candidate)) cycle
             if (.not. root_handle(candidate)) cycle
             if (handle_mode(candidate) /= MODE_WRITE) cycle
-            if (writers(candidate)%path /= trim(unlimited_buffers(slot)%file_path)) cycle
+            if (writers(candidate)%file%path /= trim(unlimited_buffers(slot)%file_path)) cycle
             root = candidate
             root_slot(slot) = candidate
             exit
@@ -1676,17 +1376,6 @@ contains
         call require_ok(status)
     end subroutine close_root
 
-    subroutine checkpoint_stream_writer(slot, status)
-        integer, intent(in) :: slot
-        type(fortio_status_t), intent(inout) :: status
-
-        call status%clear()
-        if (.not. writers(slot)%streaming) return
-        call writers(slot)%close(status)
-        if (.not. status%ok()) return
-        call writers(slot)%reopen(trim(writers(slot)%path), status)
-    end subroutine checkpoint_stream_writer
-
     subroutine refresh_read_shadow(root)
         integer, intent(in) :: root
         type(fortio_status_t) :: status
@@ -1699,11 +1388,9 @@ contains
             call require_ok(status)
             read_shadow_open(root) = .false.
         end if
-        call writers(root)%close(status)
+        call writers(root)%flush(status)
         call require_ok(status)
-        call writers(root)%reopen(trim(writers(root)%path), status)
-        call require_ok(status)
-        call files(root)%open(trim(writers(root)%path), status)
+        call files(root)%open(trim(writers(root)%file%path), status)
         call require_ok(status)
         read_shadow_open(root) = .true.
         write_dirty(root) = .false.
@@ -1726,31 +1413,23 @@ contains
 
     subroutine flush_unlimited_buffers(root)
         integer, intent(in) :: root
-        type(fortio_status_t) :: status
         integer :: slot
 
         do slot = 1, MAX_OPEN_FILES
             if (.not. in_use(slot)) cycle
             if (root_slot(slot) /= root .or. handle_mode(slot) /= MODE_UNLIMITED) cycle
             if (.not. unlimited_buffers(slot)%dirty) cycle
-            if (writers(root)%object_exists(trim(unlimited_buffers(slot)%path))) &
-                call writers(root)%remove_dataset(trim(unlimited_buffers(slot)%path), status)
-            select case (unlimited_buffers(slot)%type_code)
-            case (UNLIMITED_INTEGER)
-                call writers(root)%add_i32_1(trim(unlimited_buffers(slot)%path), &
-                    unlimited_buffers(slot)%values_i32(:unlimited_buffers(slot)%used), status)
-            case (UNLIMITED_DOUBLE)
-                if (allocated(unlimited_buffers(slot)%matrix_r64)) then
-                    call writers(root)%add_r64_2(trim(unlimited_buffers(slot)%path), &
-                        unlimited_buffers(slot)%matrix_r64(:, :unlimited_buffers(slot)%used), &
-                        status)
+            associate (buffer => unlimited_buffers(slot))
+                call remove(root, trim(buffer%path))
+                if (buffer%type_code == UNLIMITED_INTEGER) then
+                    call add_i32(root, buffer%path, buffer%values_i32, [buffer%used])
+                else if (allocated(buffer%matrix_r64)) then
+                    call add_r64(root, buffer%path, buffer%matrix_r64, &
+                        [buffer%row_count, buffer%used])
                 else
-                    call writers(root)%add_r64_1(trim(unlimited_buffers(slot)%path), &
-                        unlimited_buffers(slot)%values_r64(:unlimited_buffers(slot)%used), &
-                        status)
+                    call add_r64(root, buffer%path, buffer%values_r64, [buffer%used])
                 end if
-            end select
-            call require_ok(status)
+            end associate
             unlimited_buffers(slot)%dirty = .false.
         end do
     end subroutine flush_unlimited_buffers
@@ -1772,14 +1451,6 @@ contains
         end do
         call handle_table_unlock()
     end subroutine invalidate_root
-
-    subroutine clear_all_handles()
-        integer :: slot
-
-        do slot = 1, MAX_OPEN_FILES
-            call clear_handle(slot)
-        end do
-    end subroutine clear_all_handles
 
     subroutine clear_nonpersistent_handles()
         integer :: slot
@@ -1859,25 +1530,6 @@ contains
         end if
     end subroutine joined_path_into
 
-    function append_path(prefix, name) result(path)
-        character(len=*), intent(in) :: prefix, name
-        character(len=:), allocatable :: path
-        character(len=:), allocatable :: clean_prefix, clean_name
-
-        clean_prefix = trim(adjustl(prefix))
-        clean_name = trim(adjustl(name))
-        if (clean_prefix == "." .or. clean_prefix == "/") clean_prefix = ""
-        do while (len(clean_name) > 0)
-            if (clean_name(1:1) /= "/") exit
-            clean_name = clean_name(2:)
-        end do
-        if (len(clean_prefix) == 0) then
-            path = clean_name
-        else
-            path = trim(clean_prefix)//"/"//clean_name
-        end if
-    end function append_path
-
     subroutine require_bounds(actual_shape, lbounds, ubounds)
         integer, intent(in) :: actual_shape(:), lbounds(:), ubounds(:)
 
@@ -1886,16 +1538,99 @@ contains
         if (any(ubounds - lbounds + 1 /= actual_shape)) error stop "HDF5 bounds shape mismatch"
     end subroutine require_bounds
 
-    subroutine prepare_overwrite(slot, dataset)
+    !> Whether `dataset` is to be written. One that exists is left alone or removed first,
+    !> as h5overwrite says.
+    logical function prepare_dataset(slot, dataset) result(absent)
         integer, intent(in) :: slot
         character(len=*), intent(in) :: dataset
-        type(fortio_status_t) :: status
 
         write_dirty(root_slot(slot)) = .true.
-        if (.not. h5overwrite) return
-        call writers(root_slot(slot))%remove_dataset(joined_path(slot, dataset), status)
+        if (h5overwrite) call remove(root_slot(slot), joined_path(slot, dataset))
+        absent = .not. writers(root_slot(slot))%exists(joined_path(slot, dataset))
+    end function prepare_dataset
+
+    subroutine remove(root, path)
+        integer, intent(in) :: root
+        character(len=*), intent(in) :: path
+        type(fortio_status_t) :: status
+
+        if (.not. writers(root)%exists(path)) return
+        call writers(root)%remove(path, status)
         call require_ok(status)
-    end subroutine prepare_overwrite
+    end subroutine remove
+
+    ! `value` has the dimensions `lengths` in Fortran order.
+
+    subroutine add_i32(slot, dataset, value, lengths)
+        integer, intent(in) :: slot, lengths(:)
+        character(len=*), intent(in) :: dataset
+        integer(int32), intent(in) :: value(product(int(lengths, int64)))
+        type(fortio_status_t) :: status
+
+        if (.not. prepare_dataset(slot, dataset)) return
+        call writers(root_slot(slot))%write(joined_path(slot, dataset), value, status, &
+            dims=int(lengths(size(lengths):1:-1), int64))
+        call require_ok(status)
+    end subroutine add_i32
+
+    subroutine add_i64(slot, dataset, value, lengths)
+        integer, intent(in) :: slot, lengths(:)
+        character(len=*), intent(in) :: dataset
+        integer(int64), intent(in) :: value(product(int(lengths, int64)))
+        type(fortio_status_t) :: status
+
+        if (.not. prepare_dataset(slot, dataset)) return
+        call writers(root_slot(slot))%write(joined_path(slot, dataset), value, status, &
+            dims=int(lengths(size(lengths):1:-1), int64))
+        call require_ok(status)
+    end subroutine add_i64
+
+    subroutine add_r32(slot, dataset, value, lengths)
+        integer, intent(in) :: slot, lengths(:)
+        character(len=*), intent(in) :: dataset
+        real(real32), intent(in) :: value(product(int(lengths, int64)))
+        type(fortio_status_t) :: status
+
+        if (.not. prepare_dataset(slot, dataset)) return
+        call writers(root_slot(slot))%write(joined_path(slot, dataset), value, status, &
+            dims=int(lengths(size(lengths):1:-1), int64))
+        call require_ok(status)
+    end subroutine add_r32
+
+    subroutine add_r64(slot, dataset, value, lengths)
+        integer, intent(in) :: slot, lengths(:)
+        character(len=*), intent(in) :: dataset
+        real(real64), intent(in) :: value(product(int(lengths, int64)))
+        type(fortio_status_t) :: status
+
+        if (.not. prepare_dataset(slot, dataset)) return
+        call writers(root_slot(slot))%write(joined_path(slot, dataset), value, status, &
+            dims=int(lengths(size(lengths):1:-1), int64))
+        call require_ok(status)
+    end subroutine add_r64
+
+    subroutine add_c64(slot, dataset, value, lengths)
+        integer, intent(in) :: slot, lengths(:)
+        character(len=*), intent(in) :: dataset
+        complex(real64), intent(in) :: value(product(int(lengths, int64)))
+        type(fortio_status_t) :: status
+
+        if (.not. prepare_dataset(slot, dataset)) return
+        call writers(root_slot(slot))%write(joined_path(slot, dataset), value, status, &
+            dims=int(lengths(size(lengths):1:-1), int64), &
+            members=["real", "imag"])
+        call require_ok(status)
+    end subroutine add_c64
+
+    subroutine add_text(slot, dataset, value)
+        integer, intent(in) :: slot
+        character(len=*), intent(in) :: dataset, value
+        type(fortio_status_t) :: status
+
+        if (.not. prepare_dataset(slot, dataset)) return
+        call writers(root_slot(slot))%write(joined_path(slot, dataset), value, status)
+        call require_ok(status)
+    end subroutine add_text
 
     subroutine add_common_attributes(slot, dataset, comment, unit)
         integer, intent(in) :: slot
@@ -1906,11 +1641,11 @@ contains
 
         path = joined_path(slot, dataset)
         if (present(comment)) then
-            call writers(root_slot(slot))%add_text_attribute(path, "comment", comment, status)
+            call writers(root_slot(slot))%ascii_attribute(path, "comment", comment, status)
             call require_ok(status)
         end if
         if (present(unit)) then
-            call writers(root_slot(slot))%add_text_attribute(path, "unit", unit, status)
+            call writers(root_slot(slot))%ascii_attribute(path, "unit", unit, status)
             call require_ok(status)
         end if
     end subroutine add_common_attributes
@@ -1925,10 +1660,12 @@ contains
 
         path = joined_path(slot, dataset)
         converted = int(lbounds, int32)
-        call writers(root_slot(slot))%add_i32_attribute(path, "lbounds", converted, status)
+        call writers(root_slot(slot))%attribute(path, "lbounds", converted, status, &
+            dims=[size(converted, kind=int64)])
         call require_ok(status)
         converted = int(ubounds, int32)
-        call writers(root_slot(slot))%add_i32_attribute(path, "ubounds", converted, status)
+        call writers(root_slot(slot))%attribute(path, "ubounds", converted, status, &
+            dims=[size(converted, kind=int64)])
         call require_ok(status)
     end subroutine add_bounds_attributes
 
@@ -1939,8 +1676,8 @@ contains
         type(fortio_status_t) :: status
 
         if (.not. present(accuracy)) return
-        call writers(root_slot(slot))%add_r64_attribute(joined_path(slot, dataset), &
-            "accuracy", accuracy, status)
+        call writers(root_slot(slot))%attribute(joined_path(slot, dataset), &
+            "accuracy", [accuracy], status)
         call require_ok(status)
     end subroutine add_accuracy_attribute
 
