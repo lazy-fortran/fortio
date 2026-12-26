@@ -56,7 +56,7 @@ if(NOT fortstd_FOUND AND NOT TARGET fortstd)
     endif()
     FetchContent_Declare(fortstd
         GIT_REPOSITORY https://github.com/lazy-fortran/fortstd.git
-        GIT_TAG 3976edc68dadd33e9f91423abbd62d7ad615d487
+        GIT_TAG 22083b07080f76f6e5799c140a67d3f323c1af1e
         GIT_SHALLOW FALSE
     )
     FetchContent_MakeAvailable(fortstd)
@@ -68,7 +68,7 @@ endif()
 if(NOT TARGET fortzip)
     FetchContent_Declare(fortzip
         GIT_REPOSITORY https://github.com/lazy-fortran/fortzip.git
-        GIT_TAG 17fa20a5f757f092c27b98d56ab15cd881552c05
+        GIT_TAG afb5e2454cfc8810fcd5f9437928fb54b84c4e69
         GIT_SHALLOW FALSE
         SOURCE_SUBDIR test
     )
