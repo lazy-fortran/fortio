@@ -576,11 +576,9 @@ contains
         integer(int64), allocatable :: dimensions(:)
         type(fortio_status_t) :: status
         integer :: slot
-        character(len=2048) :: path
 
         slot = require_readable(h5id)
-        call joined_path_into(slot, dataset, path)
-        call files(root_slot(slot))%read_into_r64_2(trim(path), value, status)
+        call files(root_slot(slot))%read_into_r64_2(joined_path(slot, dataset), value, status)
         if (status%ok()) return
         if (status%code /= FORTIO_ETYPE) call require_ok(status)
         call read_compatible_r64_flat(h5id, dataset, temporary, dimensions)
@@ -1488,47 +1486,32 @@ contains
         call handle_table_unlock()
     end subroutine clear_handle
 
+    pure integer function joined_length(slot, name) result(length)
+        integer, intent(in) :: slot
+        character(len=*), intent(in) :: name
+
+        length = len_trim(handle_prefix(slot))
+        if (verify(name, " /") == 0) return
+        if (length > 0) length = length + 1
+        length = length + len_trim(name) - verify(name, " /") + 1
+    end function joined_length
+
+    !> `name` below the group of the handle, without slashes at its beginning.
     function joined_path(slot, name) result(path)
         integer, intent(in) :: slot
         character(len=*), intent(in) :: name
-        character(len=:), allocatable :: path
-        character(len=:), allocatable :: clean_name
-
-        clean_name = trim(adjustl(name))
-        do while (len(clean_name) > 0)
-            if (clean_name(1:1) /= "/") exit
-            clean_name = clean_name(2:)
-        end do
-        if (len_trim(handle_prefix(slot)) == 0) then
-            path = clean_name
-        else if (len(clean_name) == 0) then
-            path = trim(handle_prefix(slot))
-        else
-            path = trim(handle_prefix(slot))//"/"//clean_name
-        end if
-    end function joined_path
-
-    subroutine joined_path_into(slot, name, path)
-        integer, intent(in) :: slot
-        character(len=*), intent(in) :: name
-        character(len=*), intent(out) :: path
-        character(len=len(path)) :: clean_name
+        character(len=joined_length(slot, name)) :: path
         integer :: first
 
-        clean_name = trim(adjustl(name))
-        first = 1
-        do while (first <= len_trim(clean_name))
-            if (clean_name(first:first) /= "/") exit
-            first = first + 1
-        end do
-        if (len_trim(handle_prefix(slot)) == 0) then
-            path = clean_name(first:)
-        else if (first > len_trim(clean_name)) then
-            path = trim(handle_prefix(slot))
+        first = verify(name, " /")
+        if (first == 0) then
+            path = handle_prefix(slot)
+        else if (len_trim(handle_prefix(slot)) == 0) then
+            path = name(first:)
         else
-            path = trim(handle_prefix(slot))//"/"//clean_name(first:)
+            path = trim(handle_prefix(slot)) // "/" // name(first:)
         end if
-    end subroutine joined_path_into
+    end function joined_path
 
     subroutine require_bounds(actual_shape, lbounds, ubounds)
         integer, intent(in) :: actual_shape(:), lbounds(:), ubounds(:)

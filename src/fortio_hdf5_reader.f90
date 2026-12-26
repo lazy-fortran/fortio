@@ -660,9 +660,9 @@ contains
 
     pure function clean(path) result(name)
         character(len=*), intent(in) :: path
-        character(len=:), allocatable :: name
+        character(len=len_trim(adjustl(path))) :: name
 
-        name = trim(adjustl(path))
+        name = adjustl(path)
     end function clean
 
     !> The bytes as characters, zeros as `blank` if present.

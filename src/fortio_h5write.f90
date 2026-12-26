@@ -362,7 +362,7 @@ contains
         integer :: parent, cut
         type(fortio_status_t) :: status
 
-        p = normalized(path)
+        call normalize(path, p)
         idx = this%table(place_of(this, p))
         if (idx == 0 .and. this%existing .and. len(p) > 1) then
             ! The links of a group are read when one of them is needed.
@@ -398,9 +398,9 @@ contains
     end function place_of
 
     !> `path` with one slash before every name.
-    pure function normalized(path) result(p)
+    pure subroutine normalize(path, p)
         character(len=*), intent(in) :: path
-        character(len=:), allocatable :: p
+        character(len=:), allocatable, intent(out) :: p
         character(len=len(path) + 1) :: work
         integer :: first, last, n
 
@@ -426,7 +426,7 @@ contains
         else
             p = work(:n)
         end if
-    end function normalized
+    end subroutine normalize
 
     !> Number of a new object `path` whose parent groups are created as needed.
     recursive integer function add_object(this, path, kind, status) result(idx)
@@ -443,7 +443,7 @@ contains
             call status%set(FORTIO_ESTATE, "HDF5 writer is not open")
             return
         end if
-        p = normalized(path)
+        call normalize(path, p)
         if (this%object(p) > 0) then
             call status%set(FORTIO_EEXIST, p // " exists")
             return

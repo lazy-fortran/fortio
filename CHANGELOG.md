@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+- Keep names intact when several threads use files at once. With gfortran, the
+  length of a name could be that of another thread.
 - Write HDF5 and NetCDF-4 files through one writer. `h5_writer_t` of
   `fortio_h5write` replaces `hdf5_writer_t`, and `fortio_hdf5_writer` is gone.
 - Write values to the file as they are put instead of keeping them in memory,

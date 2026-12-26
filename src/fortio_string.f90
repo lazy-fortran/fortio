@@ -86,15 +86,28 @@ module fortio_string
 
 contains
 
+    elemental integer function string_len(s)
+        type(string_t), intent(in) :: s
+
+        string_len = 0
+        if (allocated(s%text)) string_len = len(s%text)
+    end function string_len
+
+    elemental integer function string_length(self)
+        class(string_t), intent(in) :: self
+
+        string_length = 0
+        if (allocated(self%text)) string_length = len(self%text)
+    end function string_length
+
+    ! gfortran keeps the length of a deferred-length function result in static memory,
+    ! which threads would share. The lengths here are known before the call.
+
     pure function chars(s) result(text)
         type(string_t), intent(in) :: s
-        character(len=:), allocatable :: text
+        character(len=string_len(s)) :: text
 
-        if (allocated(s%text)) then
-            text = s%text
-        else
-            text = ""
-        end if
+        if (allocated(s%text)) text = s%text
     end function chars
 
     elemental function string_from_char(text) result(s)
@@ -185,14 +198,14 @@ contains
                 if (ios == 0 .and. back == value) exit
             end if
         end do
-        s%text = compact_exponent(adjustl(buffer))
+        call compact_exponent(adjustl(buffer), s%text)
     end function shortest_real
 
     !> Positional text for decimal exponents -4 to 15 and `d.ddde<exp>` otherwise,
     !> from the `es` text `text`.
-    pure function compact_exponent(text) result(out)
+    pure subroutine compact_exponent(text, out)
         character(len=*), intent(in) :: text
-        character(len=:), allocatable :: out
+        character(len=:), allocatable, intent(out) :: out
         character(len=:), allocatable :: sign, digits
         integer :: epos, last, e, n
 
@@ -220,7 +233,7 @@ contains
         else
             out = sign // digits(1:e + 1) // "." // digits(e + 2:)
         end if
-    end function compact_exponent
+    end subroutine compact_exponent
 
     elemental function string_from_logical(value) result(s)
         logical, intent(in) :: value
@@ -235,24 +248,10 @@ contains
 
     pure function string_str(self) result(text)
         class(string_t), intent(in) :: self
-        character(len=:), allocatable :: text
+        character(len=string_length(self)) :: text
 
-        text = chars(self)
+        if (allocated(self%text)) text = self%text
     end function string_str
-
-    elemental integer function string_len(s)
-        type(string_t), intent(in) :: s
-
-        string_len = 0
-        if (allocated(s%text)) string_len = len(s%text)
-    end function string_len
-
-    elemental integer function string_length(self)
-        class(string_t), intent(in) :: self
-
-        string_length = 0
-        if (allocated(self%text)) string_length = len(self%text)
-    end function string_length
 
     elemental logical function string_is_empty(self)
         class(string_t), intent(in) :: self

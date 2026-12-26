@@ -930,7 +930,7 @@ contains
             n = iand(bits, 65535)
             allocate (t%member_names(n), t%member_offsets(n), t%members(n))
             do i = 1, n
-                name = name_at(p)
+                name = text_of(this%bytes(p, name_length(p)))
                 t%member_names(i) = name
                 if (version >= 3) then
                     p = p + len(name) + 1
@@ -963,7 +963,7 @@ contains
             t%full_width = child%full_width
             p = p + sub
             do i = 1, n
-                nlen = len(name_at(p)) + 1
+                nlen = int(name_length(p)) + 1
                 if (version >= 3) then
                     p = p + nlen
                 else
@@ -1002,9 +1002,9 @@ contains
 
     contains
 
-        function name_at(q) result(text)
+        !> Bytes from `q` to the next NUL.
+        integer(int64) function name_length(q)
             integer(int64), intent(in) :: q
-            character(len=:), allocatable :: text
             integer(int64) :: e
 
             e = q
@@ -1012,8 +1012,8 @@ contains
                 if (this%m(e) == 0_int8) exit
                 e = e + 1
             end do
-            text = text_of(this%bytes(q, e - q))
-        end function name_at
+            name_length = e - q
+        end function name_length
 
     end function parse_type
 
@@ -2579,10 +2579,9 @@ contains
 
     pure function text_of(b) result(text)
         integer(int8), intent(in) :: b(:)
-        character(len=:), allocatable :: text
+        character(len=size(b)) :: text
         integer :: i
 
-        allocate (character(len=size(b)) :: text)
         do i = 1, size(b)
             text(i:i) = achar(iand(int(b(i), int32), 255))
         end do

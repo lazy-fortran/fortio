@@ -197,19 +197,13 @@ contains
 
         integer function fail(message)
             character(len=*), intent(in) :: message
+            character(len=20) :: number
 
-            call this%error%set(FORTIO_EFORMAT, "XML line " // line_text() // ": " // message)
+            write (number, "(i0)") this%line()
+            call this%error%set(FORTIO_EFORMAT, "XML line " // trim(number) // ": " // message)
             this%event = XML_ERROR
             fail = XML_ERROR
         end function fail
-
-        function line_text() result(text)
-            character(len=:), allocatable :: text
-            type(string_t) :: s
-
-            s = string(this%line())
-            text = s%str()
-        end function line_text
 
         logical function starts(at, prefix)
             integer, intent(in) :: at
@@ -422,12 +416,14 @@ contains
     function reader_text(this) result(text)
         class(xml_reader_t), intent(in) :: this
         type(string_t) :: text
+        character(len=:), allocatable :: plain
 
         if (this%text_raw) then
-            text = normalize_lines(this%doc(this%text_span%first:this%text_span%last))
+            call normalize_lines(this%doc(this%text_span%first:this%text_span%last), plain)
         else
-            text = decode(this%doc(this%text_span%first:this%text_span%last), .false.)
+            call decode(this%doc(this%text_span%first:this%text_span%last), .false., plain)
         end if
+        text = plain
     end function reader_text
 
     integer function reader_attribute_count(this)
@@ -448,8 +444,10 @@ contains
         class(xml_reader_t), intent(in) :: this
         integer, intent(in) :: i
         type(string_t) :: value
+        character(len=:), allocatable :: text
 
-        value = decode(this%doc(this%attrs(i)%value%first:this%attrs(i)%value%last), .true.)
+        call decode(this%doc(this%attrs(i)%value%first:this%attrs(i)%value%last), .true., text)
+        value = text
     end function reader_attribute_value
 
     !> Value of attribute `name` of the current start event, `default` (or empty) if absent.
@@ -522,9 +520,9 @@ contains
         end if
     end function reader_status
 
-    pure function normalize_lines(raw) result(out)
+    pure subroutine normalize_lines(raw, out)
         character(len=*), intent(in) :: raw
-        character(len=:), allocatable :: out
+        character(len=:), allocatable, intent(out) :: out
         integer :: i, k
 
         if (index(raw, achar(13)) == 0) then
@@ -547,18 +545,18 @@ contains
             i = i + 1
         end do
         out = out(1:k)
-    end function normalize_lines
+    end subroutine normalize_lines
 
     !> Replace entity and character references; in attributes, whitespace becomes a space.
-    function decode(raw, attribute) result(out)
+    subroutine decode(raw, attribute, out)
         character(len=*), intent(in) :: raw
         logical, intent(in) :: attribute
-        character(len=:), allocatable :: out
+        character(len=:), allocatable, intent(out) :: out
         character(len=:), allocatable :: text
         character(len=4) :: utf8
         integer :: i, k, semi, code, nb, ios
 
-        text = normalize_lines(raw)
+        call normalize_lines(raw, text)
         if (attribute) then
             do i = 1, len(text)
                 if (text(i:i) == achar(9) .or. text(i:i) == achar(10)) text(i:i) = " "
@@ -619,7 +617,7 @@ contains
             i = semi + 1
         end do
         out = out(1:k)
-    end function decode
+    end subroutine decode
 
     pure subroutine encode_utf8(code, bytes, nb)
         integer, intent(in) :: code
