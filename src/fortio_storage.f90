@@ -735,8 +735,8 @@ contains
         if (.not. status%ok()) return
         origin = 0
         call list%add(0_int64, this%sizes(k), 0, origin)
-        call read_chunks(stored, list, this%chunk, this%width, filters(this), origin, &
-            this%chunk, this%images(k)%bytes, code)
+        call read_chunks(stored, list, this%chunk, this%chunk, this%width, filters(this), &
+            origin, this%chunk, this%images(k)%bytes, code)
         if (code /= CHUNK_OK) call status%set(FORTIO_EIO, "a written chunk cannot be read")
         this%filled(k) = 0
     end subroutine load_chunk

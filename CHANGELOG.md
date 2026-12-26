@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+- Keep decompressed chunks that a read used only in part, up to 64 MiB for each
+  of the last eight datasets, and read further chunks ahead on idle threads.
 - Keep names intact when several threads use files at once. With gfortran, the
   length of a name could be that of another thread.
 - Write HDF5 and NetCDF-4 files through one writer. `h5_writer_t` of

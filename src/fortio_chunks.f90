@@ -17,6 +17,10 @@ module fortio_chunks
 
     integer(int64), parameter :: MODULUS = 65535_int64
 
+    type :: buffer_t
+        integer(int8), allocatable :: bytes(:)
+    end type buffer_t
+
     !> The stored chunks of a dataset.
     type, public :: chunk_list_t
         integer(int64) :: count = 0
@@ -26,13 +30,14 @@ module fortio_chunks
         integer, allocatable :: mask(:)
         !> First element of chunk k, offset(:, k), counted from 0.
         integer(int64), allocatable :: offset(:, :)
+        !> Chunks without their filters that a later read may need, when each was read
+        !> last, and how often one was missing.
+        type(buffer_t), allocatable, private :: decoded(:)
+        integer(int64), allocatable, private :: used(:)
+        integer(int64), private :: clock = 0, misses = 0
     contains
         procedure :: add => list_add
     end type chunk_list_t
-
-    type :: buffer_t
-        integer(int8), allocatable :: bytes(:)
-    end type buffer_t
 
     !> Memory that one thread uses for one chunk after the other.
     type :: workspace_t
@@ -43,8 +48,10 @@ module fortio_chunks
     type :: job_t
         integer(int8), pointer, contiguous :: file(:) => null(), out(:) => null()
         type(chunk_list_t), pointer :: chunks => null()
-        !> The chunks that hold a part of the box.
+        !> The chunks that hold a part of the box, then those read ahead, and which of
+        !> them are kept in memory.
         integer(int64), pointer :: hits(:) => null()
+        logical, pointer :: keep(:) => null()
         integer(int64), pointer :: chunk_shape(:) => null(), start(:) => null(), count(:) => null()
         integer, pointer :: filters(:) => null(), codes(:) => null()
         type(workspace_t), pointer :: spaces(:) => null()
@@ -53,6 +60,8 @@ module fortio_chunks
 
     !> Bytes that are worth a thread, with filters to undo and without.
     integer(int64), parameter :: WORTH_DECODING = 524288_int64, WORTH_COPYING = 4194304_int64
+    !> Bytes of chunks to keep in memory for one dataset, as many as netCDF-C keeps.
+    integer(int64), parameter :: KEPT = 67108864_int64
 
     public :: read_chunks
 
@@ -95,35 +104,51 @@ contains
 
     !> Elements start + 1 to start + count of every dimension into `out`. Elements
     !> without a stored chunk keep their value.
-    subroutine read_chunks(file, chunks, chunk_shape, width, filters, start, count, out, code)
+    !>
+    !> A chunk that lies only partly in the box stays in memory, since the next box often
+    !> needs the rest of it. If all chunks fit there, every miss also reads as many more
+    !> chunks as have been missed so far, on the threads that one chunk leaves idle.
+    subroutine read_chunks(file, chunks, dims, chunk_shape, width, filters, start, count, out, code)
         integer(int8), intent(in), contiguous, target :: file(:)
-        type(chunk_list_t), intent(in), target :: chunks
-        integer(int64), intent(in) :: chunk_shape(:), start(:), count(:)
+        type(chunk_list_t), intent(inout), target :: chunks
+        integer(int64), intent(in) :: dims(:), chunk_shape(:), start(:), count(:)
         integer, intent(in) :: width, filters(:)
         integer(int8), intent(inout), contiguous, target :: out(:)
         integer, intent(out) :: code
         type(job_t), target :: job
         integer(int64), allocatable, target :: hits(:), box(:, :)
         integer, allocatable, target :: codes(:), pipeline(:)
+        logical, allocatable, target :: keep(:)
         type(workspace_t), allocatable, target :: spaces(:)
-        integer(int64) :: k, n, worth
+        integer(int64) :: k, n, worth, bytes, missed, ahead
         integer :: threads
 
-        allocate (hits(chunks%count))
+        allocate (hits(chunks%count), keep(chunks%count))
+        bytes = product(chunk_shape) * width
+        missed = 0
         n = 0
         do k = 1, chunks%count
             if (any(chunks%offset(:, k) >= start + count) .or. &
                 any(chunks%offset(:, k) + chunk_shape <= start)) cycle
             n = n + 1
             hits(n) = k
+            keep(n) = partly(k) .and. (missed + 1) * bytes <= KEPT
+            if (.not. keep(n)) cycle
+            if (allocated(chunks%decoded)) then
+                if (allocated(chunks%decoded(k)%bytes)) cycle
+            end if
+            missed = missed + 1
         end do
         code = CHUNK_OK
         if (n == 0) return
+        ahead = 0
+        if (any(keep(:n))) call make_room()
 
         worth = WORTH_COPYING
         if (size(filters) > 0) worth = WORTH_DECODING
-        threads = parallel_threads(n, 1 + worth / max(1_int64, product(chunk_shape) * width))
-        allocate (box(size(start), 3), codes(n), pipeline(size(filters)), spaces(threads))
+        threads = parallel_threads(n + ahead, 1 + worth / max(1_int64, bytes))
+        if (threads == 1) ahead = 0
+        allocate (box(size(start), 3), codes(n + ahead), pipeline(size(filters)), spaces(threads))
         box(:, 1) = chunk_shape
         box(:, 2) = start
         box(:, 3) = count
@@ -133,6 +158,7 @@ contains
         job%out => out
         job%chunks => chunks
         job%hits => hits
+        job%keep => keep
         job%chunk_shape => box(:, 1)
         job%start => box(:, 2)
         job%count => box(:, 3)
@@ -140,10 +166,72 @@ contains
         job%codes => codes
         job%spaces => spaces
         job%width = width
-        call parallel_do(read_hit, n, threads, c_loc(job))
-        do k = n, 1, -1
-            if (codes(k) /= CHUNK_OK) code = codes(k)
+        call parallel_do(read_hit, n + ahead, threads, c_loc(job))
+        do k = n + ahead, 1, -1
+            if (codes(k) == CHUNK_OK) cycle
+            if (k <= n) code = codes(k)
+            if (.not. keep(k)) cycle
+            ! A chunk read ahead gives its error when it is asked for.
+            if (allocated(chunks%decoded(hits(k))%bytes)) &
+                deallocate (chunks%decoded(hits(k))%bytes)
         end do
+
+    contains
+
+        !> The box leaves out elements of chunk `k`, and it takes work to get them again.
+        pure logical function partly(k)
+            integer(int64), intent(in) :: k
+            integer :: i
+
+            partly = any(start > chunks%offset(:, k)) .or. any(start + count < &
+                min(chunks%offset(:, k) + chunk_shape, dims))
+            if (partly) partly = .not. all([(btest(chunks%mask(k), i - 1), i=1, size(filters))])
+        end function partly
+
+        !> Forgets the chunks that have not been used for longest and chooses those to
+        !> read ahead.
+        subroutine make_room()
+            integer(int64) :: i, oldest, held
+
+            if (.not. allocated(chunks%decoded)) then
+                allocate (chunks%decoded(chunks%count), chunks%used(chunks%count))
+                chunks%used = 0
+            end if
+            chunks%clock = chunks%clock + 1
+            chunks%used(hits(:n)) = chunks%clock
+            held = 0
+            do i = 1, chunks%count
+                if (allocated(chunks%decoded(i)%bytes)) held = held + 1
+            end do
+            do while (held > 0 .and. (held + missed) * bytes > KEPT)
+                ! Those of the oldest read go together.
+                oldest = chunks%clock
+                do i = 1, chunks%count
+                    if (allocated(chunks%decoded(i)%bytes)) oldest = min(oldest, chunks%used(i))
+                end do
+                if (oldest == chunks%clock) exit
+                do i = 1, chunks%count
+                    if (chunks%used(i) /= oldest) cycle
+                    if (.not. allocated(chunks%decoded(i)%bytes)) cycle
+                    deallocate (chunks%decoded(i)%bytes)
+                    held = held - 1
+                end do
+            end do
+            if (missed == 0) return
+            if (chunks%count * bytes <= KEPT) then
+                do i = 1, chunks%count
+                    if (ahead == chunks%misses) exit
+                    k = 1 + mod(hits(n) + i - 1, chunks%count)
+                    if (chunks%used(k) > 0) cycle
+                    ahead = ahead + 1
+                    hits(n + ahead) = k
+                    keep(n + ahead) = .true.
+                    chunks%used(k) = chunks%clock
+                end do
+            end if
+            chunks%misses = chunks%misses + missed
+        end subroutine make_room
+
     end subroutine read_chunks
 
     !> One of the chunks that `read_chunks` found.
@@ -154,20 +242,28 @@ contains
         type(job_t), pointer :: job
 
         call c_f_pointer(context, job)
-        call read_chunk(job%file, job%chunks, job%hits(item), job%chunk_shape, job%width, &
-            job%filters, job%start, job%count, job%out, job%spaces(thread)%work, &
-            job%spaces(thread)%decoded, job%codes(item))
+        if (job%keep(item)) then
+            call read_chunk(job%file, job%chunks, job%hits(item), job%chunk_shape, job%width, &
+                job%filters, job%start, job%count, job%out, job%spaces(thread)%work, &
+                job%chunks%decoded(job%hits(item)), .true., job%codes(item))
+        else
+            call read_chunk(job%file, job%chunks, job%hits(item), job%chunk_shape, job%width, &
+                job%filters, job%start, job%count, job%out, job%spaces(thread)%work, &
+                job%spaces(thread)%decoded, .false., job%codes(item))
+        end if
     end subroutine read_hit
 
-    !> Chunk k. Different chunks write different elements of `out`.
+    !> Chunk k. Different chunks write different elements of `out`. If the chunk is to be
+    !> kept, `decoded` is empty or holds it already.
     subroutine read_chunk(file, chunks, k, chunk_shape, width, filters, start, count, out, &
-            work, decoded, code)
+            work, decoded, keep, code)
         integer(int8), intent(in), contiguous :: file(0:)
         type(chunk_list_t), intent(in) :: chunks
         integer(int64), intent(in) :: k, chunk_shape(:), start(:), count(:)
         integer, intent(in) :: width, filters(:)
         integer(int8), intent(inout), contiguous :: out(:)
         type(buffer_t), intent(inout) :: work(2), decoded
+        logical, intent(in) :: keep
         integer, intent(out) :: code
         integer(int64), dimension(size(start)) :: first, extent, in_chunk, in_box
         integer(int64) :: bytes, at, address
@@ -176,7 +272,7 @@ contains
         code = CHUNK_OK
         first = max(start, chunks%offset(:, k))
         extent = min(start + count, chunks%offset(:, k) + chunk_shape) - first
-        if (any(extent <= 0)) return
+        if (any(extent <= 0) .and. .not. keep) return
         address = chunks%address(k)
         if (address < 0 .or. chunks%stored(k) < 0 .or. &
             address > size(file, kind=int64) - chunks%stored(k)) then
@@ -187,6 +283,17 @@ contains
         in_box = first - start
         bytes = product(chunk_shape) * width
 
+        if (keep) then
+            if (.not. allocated(decoded%bytes)) then
+                allocate (decoded%bytes(bytes))
+                call undo_filters(file(address:address + chunks%stored(k) - 1), filters, &
+                    chunks%mask(k), width, work, decoded%bytes, code)
+                if (code /= CHUNK_OK) return
+            end if
+            if (all(extent > 0)) call copy_box(width, extent, decoded%bytes, chunk_shape, &
+                in_chunk, out, count, in_box)
+            return
+        end if
         associate (stored => file(address:address + chunks%stored(k) - 1))
             if (whole_rows()) then
                 at = 0
