@@ -223,7 +223,7 @@ contains
         end if
         ! Suspension can retain an open descriptor or a memory-only image
         ! that has not yet been written. Reopen only a closed on-disk image.
-        if (this%output%descriptor < 0) then
+        if (.not. this%output%opened) then
             if (this%streaming .or. this%output_initialized) then
                 call this%output%reopen(this%path, status)
                 if (.not. status%ok()) return
@@ -1208,7 +1208,7 @@ contains
             eof_address = max(eof_address, this%stream_end)
         end if
 
-        if (this%output%descriptor < 0) then
+        if (.not. this%output%opened) then
             if (this%output_initialized) then
                 call this%output%reopen(this%path, status)
                 if (.not. status%ok()) return

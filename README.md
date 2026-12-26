@@ -3,9 +3,7 @@
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24223513.svg)](https://doi.org/10.5281/zenodo.24223513)
 
 Fortio is an MIT-licensed Fortran library for a defined subset of NetCDF and
-HDF5. It reads and writes these formats without linking NetCDF, HDF5, zlib,
-or another compression
-library.
+HDF5. It reads and writes these formats without linking NetCDF, HDF5 or zlib.
 
 Fortio provides:
 
@@ -15,7 +13,8 @@ Fortio provides:
   (`fortio::netcdf_c`, `include/netcdf.h`);
 - `fortio_ncgen`, CDL to NetCDF-4 for text-based inputs;
 - CDF-1, CDF-2, and the documented NetCDF-4/HDF5 layouts;
-- an internal Deflate codec shared by HDF5, NetCDF-4, and ZIP output;
+- Deflate from [fortzip](https://github.com/lazy-fortran/fortzip) for HDF5,
+  NetCDF-4 and ZIP output, with chunks read on several threads;
 - thread-safe independent handles and serialized same-path updates;
 - fpm and installed or fetched CMake consumption.
 

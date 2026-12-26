@@ -9,8 +9,7 @@
 !> Paths are absolute or relative to the root group, components separated by `/`.
 !> Data are returned in the file's element order (last dimension fastest).
 module fortio_h5read
-    use, intrinsic :: iso_c_binding, only: c_ptr, c_int, c_int64_t, c_associated, c_null_ptr, &
-        c_f_pointer, c_null_char, c_loc
+    use, intrinsic :: iso_c_binding, only: c_ptr, c_f_pointer, c_loc
     use, intrinsic :: iso_fortran_env, only: int8, int16, int32, int64, real32, real64
     use fortio_box, only: copy_box
     use fortio_byte_order, only: exchange, native_order
@@ -20,7 +19,9 @@ module fortio_h5read
         FORTIO_ENOTSUP, FORTIO_ERANGE, FORTIO_ETYPE
     use fortio_string, only: string_t, string, append, assignment(=), operator(//), &
         operator(==), len
-    use fortio_posix, only: posix_open_read, posix_close, mapped_open, mapped_close, mapped_view
+    use fortstd_status, only: status_t
+    use fortstd_system, only: file_t, file_map_t, file_open, file_close, file_map, file_unmap, &
+        OPEN_READ
     implicit none
     private
 
@@ -115,8 +116,7 @@ module fortio_h5read
 
     type, public :: h5_reader_t
         private
-        integer(c_int) :: descriptor = -1_c_int
-        type(c_ptr) :: mapping = c_null_ptr
+        type(file_map_t) :: map
         integer(int8), pointer, contiguous :: m(:) => null()
         integer(int64) :: length = 0
         integer :: offset_size = 8
@@ -305,9 +305,8 @@ contains
         class(h5_reader_t), intent(inout) :: this
         character(len=*), intent(in) :: path
         type(fortio_status_t), intent(inout) :: status
-        type(c_ptr) :: address
-        integer(c_int64_t) :: length
-        integer(int8), pointer, contiguous :: flat(:)
+        type(file_t) :: file
+        type(status_t) :: outcome, closing
         integer(int64) :: sb, a
         integer :: version
         ! The first byte is 137 as an unsigned number.
@@ -317,22 +316,17 @@ contains
         logical :: found
 
         call this%close(status)
-        this%descriptor = posix_open_read(path // c_null_char)
-        if (this%descriptor < 0) then
+        call file_open(file, path, OPEN_READ, outcome)
+        if (outcome%ok()) then
+            call file_map(file, this%map, outcome)
+            call file_close(file, closing)
+        end if
+        if (.not. outcome%ok()) then
             call status%set(FORTIO_EIO, "cannot open " // path)
             return
         end if
-        this%mapping = mapped_open(this%descriptor)
-        if (.not. c_associated(this%mapping)) then
-            call status%set(FORTIO_EIO, "cannot map " // path)
-            call this%close(status)
-            call status%set(FORTIO_EIO, "cannot map " // path)
-            return
-        end if
-        address = mapped_view(this%mapping, length)
-        call c_f_pointer(address, flat, [length])
-        this%m(0:length - 1) => flat
-        this%length = length
+        this%length = size(this%map%bytes, kind=int64)
+        this%m(0:this%length - 1) => this%map%bytes
         ! the superblock is at 0, 512, 1024, 2048, ...
         found = .false.
         sb = 0
@@ -383,13 +377,10 @@ contains
     subroutine reader_close(this, status)
         class(h5_reader_t), intent(inout) :: this
         type(fortio_status_t), intent(inout) :: status
-        integer(c_int) :: code
+        type(status_t) :: outcome
 
-        if (c_associated(this%mapping)) code = mapped_close(this%mapping)
-        if (this%descriptor >= 0) code = posix_close(this%descriptor)
-        this%mapping = c_null_ptr
-        this%descriptor = -1_c_int
         this%m => null()
+        call file_unmap(this%map, outcome)
         this%length = 0
         this%ngroups = 0
         if (allocated(this%groups)) deallocate (this%groups)

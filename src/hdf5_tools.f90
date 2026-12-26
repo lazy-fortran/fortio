@@ -4,7 +4,8 @@ module hdf5_tools
     use fortio, only: fortio_file_t, hdf5_attribute_t
     use fortio_hdf5_writer, only: hdf5_writer_t
     use fortio_status, only: fortio_status_t, FORTIO_ENOTSUP, FORTIO_ETYPE
-    use fortio_posix, only: handle_table_lock, handle_table_unlock, posix_path_exists, &
+    use fortstd_system, only: file_exists
+    use fortio_locks, only: handle_table_lock, handle_table_unlock, &
         write_session_lock, write_session_unlock
     implicit none
     private
@@ -217,7 +218,7 @@ contains
             h5id = int(slot, HID_T)
             return
         end if
-        if (posix_path_exists(trim(filename)//c_null_char) == 0_c_int) then
+        if (.not. file_exists(trim(filename))) then
             slot = allocate_handle()
             call writers(slot)%create(trim(filename), status, h5_stream_write)
             call require_ok(status)

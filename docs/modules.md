@@ -22,7 +22,8 @@ call sites. The generated API reference documents individual procedures.
 | `fortio_hdf5_reader`, `fortio_hdf5_writer` | Shared HDF5 and NetCDF-4 storage |
 | `fortio_compression`, `fortio_shuffle` | Compression, decompression and the shuffle filter |
 | `fortio_zip` | ZIP32 archive output |
-| `fortio_bytes`, `fortio_checksum`, `fortio_posix` | Byte conversion, checksums and platform file access |
+| `fortio_bytes`, `fortio_checksum` | Files as bytes and the checksum of HDF5 metadata |
+| `fortio_locks` | Locks of open files |
 
 Internal storage modules support the public interfaces; their presence does
 not extend the format [compatibility boundary](compatibility.html).

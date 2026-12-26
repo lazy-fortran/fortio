@@ -51,7 +51,7 @@ program test_hdf5_boxes
         datasets = datasets + 1
     end do
     close (unit)
-    if (datasets /= 370) error stop "datasets are missing"
+    if (datasets /= 372) error stop "datasets are missing"
     call file%close(status)
 
 contains

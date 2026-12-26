@@ -53,7 +53,7 @@ yet have a native spelling.
 
 ## Compression and ZIP output
 
-Fortio's Deflate implementation is shared by NetCDF-4, HDF5, and ZIP output.
+NetCDF-4, HDF5 and ZIP output share the Deflate implementation of fortzip.
 It does not call zlib.
 
 ```fortran

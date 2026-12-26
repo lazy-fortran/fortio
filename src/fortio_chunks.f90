@@ -1,10 +1,11 @@
 !> Chunks of an HDF5 dataset: the filters undone and the elements of a box collected.
 module fortio_chunks
-    use, intrinsic :: iso_c_binding, only: c_size_t
+    use, intrinsic :: iso_c_binding, only: c_f_pointer, c_loc, c_ptr
     use, intrinsic :: iso_fortran_env, only: int8, int16, int32, int64
     use fortio_box, only: copy_box
-    use fortio_compression, only: inflate_zlib
     use fortio_shuffle, only: unshuffle
+    use fortstd_parallel, only: parallel_do, parallel_threads
+    use fortzip, only: zlib_decompress_into, ZIP_OK
     implicit none
     private
 
@@ -32,6 +33,26 @@ module fortio_chunks
     type :: buffer_t
         integer(int8), allocatable :: bytes(:)
     end type buffer_t
+
+    !> Memory that one thread uses for one chunk after the other.
+    type :: workspace_t
+        type(buffer_t) :: work(2), decoded
+    end type workspace_t
+
+    !> What the threads of `read_chunks` share.
+    type :: job_t
+        integer(int8), pointer, contiguous :: file(:) => null(), out(:) => null()
+        type(chunk_list_t), pointer :: chunks => null()
+        !> The chunks that hold a part of the box.
+        integer(int64), pointer :: hits(:) => null()
+        integer(int64), pointer :: chunk_shape(:) => null(), start(:) => null(), count(:) => null()
+        integer, pointer :: filters(:) => null(), codes(:) => null()
+        type(workspace_t), pointer :: spaces(:) => null()
+        integer :: width = 0
+    end type job_t
+
+    !> Bytes that are worth a thread, with filters to undo and without.
+    integer(int64), parameter :: WORTH_DECODING = 524288_int64, WORTH_COPYING = 4194304_int64
 
     public :: read_chunks
 
@@ -75,22 +96,68 @@ contains
     !> Elements start + 1 to start + count of every dimension into `out`. Elements
     !> without a stored chunk keep their value.
     subroutine read_chunks(file, chunks, chunk_shape, width, filters, start, count, out, code)
-        integer(int8), intent(in), contiguous :: file(0:)
-        type(chunk_list_t), intent(in) :: chunks
+        integer(int8), intent(in), contiguous, target :: file(:)
+        type(chunk_list_t), intent(in), target :: chunks
         integer(int64), intent(in) :: chunk_shape(:), start(:), count(:)
         integer, intent(in) :: width, filters(:)
-        integer(int8), intent(inout), contiguous :: out(:)
+        integer(int8), intent(inout), contiguous, target :: out(:)
         integer, intent(out) :: code
-        type(buffer_t) :: work(2), decoded
-        integer(int64) :: k
+        type(job_t), target :: job
+        integer(int64), allocatable, target :: hits(:), box(:, :)
+        integer, allocatable, target :: codes(:), pipeline(:)
+        type(workspace_t), allocatable, target :: spaces(:)
+        integer(int64) :: k, n, worth
+        integer :: threads
 
-        code = CHUNK_OK
+        allocate (hits(chunks%count))
+        n = 0
         do k = 1, chunks%count
-            call read_chunk(file, chunks, k, chunk_shape, width, filters, start, count, out, &
-                work, decoded, code)
-            if (code /= CHUNK_OK) return
+            if (any(chunks%offset(:, k) >= start + count) .or. &
+                any(chunks%offset(:, k) + chunk_shape <= start)) cycle
+            n = n + 1
+            hits(n) = k
+        end do
+        code = CHUNK_OK
+        if (n == 0) return
+
+        worth = WORTH_COPYING
+        if (size(filters) > 0) worth = WORTH_DECODING
+        threads = parallel_threads(n, 1 + worth / max(1_int64, product(chunk_shape) * width))
+        allocate (box(size(start), 3), codes(n), pipeline(size(filters)), spaces(threads))
+        box(:, 1) = chunk_shape
+        box(:, 2) = start
+        box(:, 3) = count
+        codes = CHUNK_OK
+        pipeline = filters
+        job%file => file
+        job%out => out
+        job%chunks => chunks
+        job%hits => hits
+        job%chunk_shape => box(:, 1)
+        job%start => box(:, 2)
+        job%count => box(:, 3)
+        job%filters => pipeline
+        job%codes => codes
+        job%spaces => spaces
+        job%width = width
+        call parallel_do(read_hit, n, threads, c_loc(job))
+        do k = n, 1, -1
+            if (codes(k) /= CHUNK_OK) code = codes(k)
         end do
     end subroutine read_chunks
+
+    !> One of the chunks that `read_chunks` found.
+    subroutine read_hit(item, thread, context)
+        integer(int64), intent(in) :: item
+        integer, intent(in) :: thread
+        type(c_ptr), intent(in) :: context
+        type(job_t), pointer :: job
+
+        call c_f_pointer(context, job)
+        call read_chunk(job%file, job%chunks, job%hits(item), job%chunk_shape, job%width, &
+            job%filters, job%start, job%count, job%out, job%spaces(thread)%work, &
+            job%spaces(thread)%decoded, job%codes(item))
+    end subroutine read_hit
 
     !> Chunk k. Different chunks write different elements of `out`.
     subroutine read_chunk(file, chunks, k, chunk_shape, width, filters, start, count, out, &
@@ -226,6 +293,7 @@ contains
             integer(int8), intent(in), contiguous :: bytes(:)
             integer(int8), intent(inout), contiguous :: result(:)
             integer(int64) :: words
+            integer :: outcome
 
             select case (filters(i))
             case (FILTER_FLETCHER32)
@@ -237,7 +305,8 @@ contains
                 if (.not. checksum_fits(bytes(:length), bytes(length + 1:))) &
                     code = CHUNK_CHECKSUM
             case (FILTER_DEFLATE)
-                if (inflate_zlib(bytes, result, produced) /= 0) then
+                call zlib_decompress_into(bytes, result, produced, outcome)
+                if (outcome /= ZIP_OK) then
                     code = CHUNK_DAMAGED
                     return
                 end if
