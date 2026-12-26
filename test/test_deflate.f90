@@ -1,8 +1,7 @@
 program test_deflate
     use, intrinsic :: iso_fortran_env, only: int8, int64, real64
     use fortio_compression, only: compress_zlib, decompress_zlib
-    use fortio_deflate, only: deflate_compress, deflate_uncompress, shuffle_bytes, &
-        unshuffle_bytes
+    use fortio_shuffle, only: shuffle, unshuffle
     use fortio_status, only: fortio_status_t
     implicit none
 
@@ -14,9 +13,9 @@ program test_deflate
     integer :: command_status, i, j
 
     input = [(int(mod(i, 127), int8), i=1, size(input))]
-    call deflate_compress(input, 4, compressed, status)
+    call compress_zlib(input, compressed, status, level=4)
     if (.not. status%ok()) error stop trim(status%message)
-    call deflate_uncompress(compressed, int(size(input), kind=8), output, status)
+    call decompress_zlib(compressed, output, status, expected_size=size(input))
     if (.not. status%ok()) error stop trim(status%message)
     if (any(output /= input)) error stop "deflate roundtrip differs"
 
@@ -26,12 +25,16 @@ program test_deflate
         end do
     end do
     raw = transfer(values, raw, size(values)*storage_size(values)/8)
-    call shuffle_bytes(raw, 8, shuffled)
-    call deflate_compress(shuffled, 4, compressed, status)
+    allocate (shuffled(size(raw)))
+    call shuffle(raw, 8, shuffled)
+    if (any(shuffled(:size(values)) /= raw(1::8))) error stop "first byte plane differs"
+
+    call compress_zlib(shuffled, compressed, status, level=4)
     if (.not. status%ok()) error stop trim(status%message)
-    call deflate_uncompress(compressed, int(size(shuffled), kind=8), output, status)
+    call decompress_zlib(compressed, output, status, expected_size=size(shuffled))
     if (.not. status%ok()) error stop trim(status%message)
-    call unshuffle_bytes(output, 8, raw)
+    raw = 0_int8
+    call unshuffle(output, 8, raw)
     if (any(reshape(transfer(raw, [0.0_real64]), shape(values)) /= values)) &
         error stop "shuffled roundtrip differs"
 

@@ -1,7 +1,7 @@
 module fortio_compression
     !! Dependency-free Deflate framing and checksum operations.
     use, intrinsic :: iso_c_binding, only: c_int, c_int8_t, c_size_t
-    use, intrinsic :: iso_fortran_env, only: int8
+    use, intrinsic :: iso_fortran_env, only: int8, int64
     use fortio_deflate_checksums, only: calculate_crc32 => crc32_calculate
     use fortio_deflate_compress, only: compress_raw => deflate_compress, &
         zlib_compress_into
@@ -9,7 +9,7 @@ module fortio_compression
     implicit none
     private
 
-    public :: compress_zlib, decompress_zlib, compress_raw, calculate_crc32
+    public :: compress_zlib, decompress_zlib, inflate_zlib, compress_raw, calculate_crc32
 
     interface
         function c_inflate_zlib(input, input_size, output, capacity, produced) &
@@ -25,6 +25,19 @@ module fortio_compression
     end interface
 
 contains
+
+    !> Decode a zlib stream into `output`: 0 on success with the number of bytes in
+    !> `produced`, 1 if the output does not fit, any other code for damaged data.
+    integer function inflate_zlib(input, output, produced) result(code)
+        integer(int8), intent(in), contiguous :: input(:)
+        integer(int8), intent(inout), contiguous :: output(:)
+        integer(int64), intent(out) :: produced
+        integer(c_size_t) :: bytes
+
+        code = c_inflate_zlib(input, size(input, kind=c_size_t), output, &
+            size(output, kind=c_size_t), bytes)
+        produced = int(bytes, int64)
+    end function inflate_zlib
 
     subroutine compress_zlib(input, output, status, level)
         !! Encode bytes as a zlib-framed Deflate stream.
@@ -47,21 +60,21 @@ contains
     subroutine decompress_zlib(input, output, status, expected_size)
         !! Decode and checksum a zlib-framed Deflate stream. A known decompressed size
         !! in `expected_size` lets the output be allocated once at its final size.
-        integer(int8), intent(in) :: input(:)
+        integer(int8), intent(in), contiguous :: input(:)
         integer(int8), allocatable, intent(out) :: output(:)
         type(fortio_status_t), intent(inout) :: status
         integer, intent(in), optional :: expected_size
         integer(int8), allocatable :: kept(:)
-        integer(c_size_t) :: capacity, produced
-        integer(c_int) :: code
+        integer(int64) :: capacity, produced
+        integer :: code
         character(len=96) :: message
 
         call status%clear()
-        capacity = max(256_c_size_t, 4 * size(input, kind=c_size_t))
-        if (present(expected_size)) capacity = max(1_c_size_t, int(expected_size, c_size_t))
+        capacity = max(256_int64, 4 * size(input, kind=int64))
+        if (present(expected_size)) capacity = max(1_int64, int(expected_size, int64))
         do
             allocate (output(capacity))
-            code = c_inflate_zlib(input, size(input, kind=c_size_t), output, capacity, produced)
+            code = inflate_zlib(input, output, produced)
             ! 1: the output did not fit, retry with twice the room
             if (code /= 1) exit
             deallocate (output)

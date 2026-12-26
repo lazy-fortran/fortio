@@ -1,0 +1,22 @@
+netcdf types4 {
+dimensions:
+    x = 3 ;
+variables:
+    ubyte ub(x) ;
+    ushort us(x) ;
+    uint ui(x) ;
+    int64 i8(x) ;
+    string name ;
+data:
+    ub = 1, 2, 255 ;
+    us = 1, 2, 65535 ;
+    ui = 1, 2, 4294967295 ;
+    i8 = 1, 2, -9007199254740992 ;
+    name = "text" ;
+group: g {
+  variables:
+    double z(x) ;
+  data:
+    z = 1, 2, 3 ;
+}
+}

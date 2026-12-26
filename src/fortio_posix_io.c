@@ -207,15 +207,6 @@ int fortio_posix_close(int descriptor)
 #endif
 }
 
-int fortio_posix_sync(int descriptor)
-{
-#ifdef _WIN32
-    return _commit(descriptor) == 0 ? 0 : -1;
-#else
-    return fsync(descriptor);
-#endif
-}
-
 int64_t fortio_posix_pwrite(
     int descriptor, const void *buffer, size_t count, int64_t offset);
 
@@ -254,52 +245,6 @@ int fortio_posix_truncate(int descriptor, int64_t length)
     return 0;
 #else
     return ftruncate(descriptor, (off_t)length);
-#endif
-}
-
-int64_t fortio_posix_pread(
-    int descriptor, void *buffer, size_t count, int64_t offset)
-{
-#ifdef _WIN32
-    HANDLE handle = (HANDLE)_get_osfhandle(descriptor);
-    OVERLAPPED overlapped = {0};
-    DWORD transferred;
-
-    if (handle == INVALID_HANDLE_VALUE || count > UINT32_MAX || offset < 0)
-        return -1;
-    overlapped.Offset = (DWORD)(uint64_t)offset;
-    overlapped.OffsetHigh = (DWORD)((uint64_t)offset >> 32);
-    if (!ReadFile(handle, buffer, (DWORD)count, &transferred, &overlapped)) {
-        if (GetLastError() != ERROR_IO_PENDING ||
-            !GetOverlappedResult(handle, &overlapped, &transferred, TRUE))
-            return -1;
-    }
-    return (int64_t)transferred;
-#else
-    size_t total = 0;
-    unsigned char *bytes = buffer;
-
-    if (offset < 0 || count > (uint64_t)INT64_MAX - (uint64_t)offset) {
-        errno = EOVERFLOW;
-        return -1;
-    }
-    while (total < count) {
-        /* Bound each call and continue after short transfers (e.g. MAX_RW_COUNT). */
-        size_t remaining = count - total;
-        size_t chunk = remaining < 1073741824U ? remaining : 1073741824U;
-        ssize_t transferred = pread(descriptor, bytes + total, chunk,
-            (off_t)(offset + (int64_t)total));
-
-        if (transferred < 0) {
-            if (errno == EINTR)
-                continue;
-            return total ? (int64_t)total : -1;
-        }
-        if (transferred == 0)
-            break;
-        total += (size_t)transferred;
-    }
-    return (int64_t)total;
 #endif
 }
 
@@ -347,38 +292,6 @@ int64_t fortio_posix_pwrite(
     }
     return (int64_t)total;
 #endif
-}
-
-static uint64_t swap_uint64(uint64_t value)
-{
-    return ((value & UINT64_C(0x00000000000000ff)) << 56) |
-           ((value & UINT64_C(0x000000000000ff00)) << 40) |
-           ((value & UINT64_C(0x0000000000ff0000)) << 24) |
-           ((value & UINT64_C(0x00000000ff000000)) << 8) |
-           ((value & UINT64_C(0x000000ff00000000)) >> 8) |
-           ((value & UINT64_C(0x0000ff0000000000)) >> 24) |
-           ((value & UINT64_C(0x00ff000000000000)) >> 40) |
-           ((value & UINT64_C(0xff00000000000000)) >> 56);
-}
-
-int64_t fortio_posix_pwrite_swap64(
-    int descriptor, const void *buffer, size_t count, int64_t offset)
-{
-    const uint64_t *source = buffer;
-    uint64_t *converted;
-    size_t index;
-    int64_t written;
-
-    if (count % sizeof(uint64_t) != 0)
-        return -1;
-    converted = malloc(count);
-    if (converted == NULL)
-        return -1;
-    for (index = 0; index < count / sizeof(uint64_t); ++index)
-        converted[index] = swap_uint64(source[index]);
-    written = fortio_posix_pwrite(descriptor, converted, count, offset);
-    free(converted);
-    return (int64_t)written;
 }
 
 void *fortio_mapped_open(int descriptor)
@@ -429,35 +342,6 @@ void *fortio_mapped_open(int descriptor)
     }
     return mapping;
 #endif
-}
-
-int64_t fortio_mapped_copy(
-    const void *opaque_mapping, void *buffer, size_t count, int64_t offset)
-{
-    const struct fortio_mapping *mapping = opaque_mapping;
-
-    if (mapping == NULL || offset < 0 ||
-        (uint64_t)offset + count > mapping->length)
-        return -1;
-    memcpy(buffer, (const char *)mapping->address + offset, count);
-    return (int64_t)count;
-}
-
-int64_t fortio_mapped_copy_swap64(
-    const void *opaque_mapping, void *buffer, size_t count, int64_t offset)
-{
-    const struct fortio_mapping *mapping = opaque_mapping;
-    const uint64_t *source;
-    uint64_t *destination = buffer;
-    size_t index;
-
-    if (mapping == NULL || offset < 0 || count % sizeof(uint64_t) != 0 ||
-        (uint64_t)offset + count > mapping->length)
-        return -1;
-    source = (const uint64_t *)((const char *)mapping->address + offset);
-    for (index = 0; index < count / sizeof(uint64_t); ++index)
-        destination[index] = swap_uint64(source[index]);
-    return (int64_t)count;
 }
 
 const void *fortio_mapped_view(const void *opaque_mapping, int64_t *length)

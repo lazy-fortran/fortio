@@ -1,6 +1,6 @@
 program test_hdf5_filtered_read
     use, intrinsic :: iso_fortran_env, only: int32, real64
-    use fortio, only: fortio_file_t, fortio_status_t, FORTIO_ENOTSUP
+    use fortio, only: fortio_file_t, fortio_status_t, FORTIO_EIO
     use fortio_hdf5_reader, only: hdf5_file_t
     implicit none
     type(fortio_file_t) :: file
@@ -56,30 +56,18 @@ program test_hdf5_filtered_read
             if (any(matrix /= reshape([(real(i, real64), i=1, 512)], [32, 16]))) &
                 error stop 'filtered matrix values'
             call file%read('multichunk', integers, status)
-            if (version == 2) then
-                if (status%code /= FORTIO_ENOTSUP) &
-                    error stop 'unsupported chunk index must report ENOTSUP'
-            else
-                if (.not. status%ok()) error stop status%message
-                if (any(integers /= [(i, i=0, 63)])) error stop 'multichunk values'
-                call check_chunk_assembly()
-            end if
+            if (.not. status%ok()) error stop status%message
+            if (any(integers /= [(i, i=0, 63)])) error stop 'multichunk values'
+            call check_chunk_assembly()
             call check_strings()
             call file%read('fletcher', vector, status)
-            if (status%code /= FORTIO_ENOTSUP) then
-                print *, 'fletcher status', status%code, 'values', vector
-                error stop 'applied fletcher32 chunk must report ENOTSUP'
-            end if
+            if (.not. status%ok()) error stop status%message
+            if (any(vector /= expected)) error stop 'checksummed values'
             call file%read('fletcher_integer', integers, status)
-            if (status%code /= FORTIO_ENOTSUP) then
-                print *, 'fletcher_integer status', status%code, 'values', integers
-                error stop 'applied fletcher32 integer chunk must report ENOTSUP'
-            end if
+            if (.not. status%ok()) error stop status%message
+            if (any(integers /= [3, -17, 42])) error stop 'checksummed integers'
             call file%read('fletcher_corrupt', vector, status)
-            if (status%code /= FORTIO_ENOTSUP) then
-                print *, 'fletcher_corrupt status', status%code, 'values', vector
-                error stop 'corrupt fletcher32 chunk must report ENOTSUP'
-            end if
+            if (status%code /= FORTIO_EIO) error stop 'a wrong checksum must report EIO'
             call file%read('fletcher_skipped', vector, status)
             if (.not. status%ok()) error stop status%message
             if (any(vector /= expected)) error stop 'skipped filter values'
@@ -149,8 +137,10 @@ contains
             error stop 'complex chunks values'
         call reader%close(status)
         call file%read('sparse_chunks', flat, status)
-        if (status%code /= FORTIO_ENOTSUP) error stop 'unwritten chunks must report ENOTSUP'
+        if (.not. status%ok()) error stop status%message
+        if (any(flat /= [1, 1, 1, 7, 7, 7, 7, 7, 7])) error stop 'fill values of missing chunks'
         call file%read('no_chunks', flat, status)
-        if (status%code /= FORTIO_ENOTSUP) error stop 'missing chunks must report ENOTSUP'
+        if (.not. status%ok()) error stop status%message
+        if (size(flat) /= 9 .or. any(flat /= 7)) error stop 'fill values without chunks'
     end subroutine check_chunk_assembly
 end program test_hdf5_filtered_read

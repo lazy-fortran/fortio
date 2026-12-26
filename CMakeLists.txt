@@ -40,13 +40,15 @@ add_library(fortio
     src/fortio_string.f90
     src/fortio_xml.f90
     src/fortio_checksum.f90
-    src/fortio_deflate.c
     src/fortio_deflate_encode.c
     src/fortio_deflate_decode.c
     src/fortio_deflate_checksums.f90
     src/fortio_deflate_compress.f90
     src/fortio_compression.f90
-    src/fortio_deflate.f90
+    src/fortio_shuffle.f90
+    src/fortio_box.f90
+    src/fortio_byte_order.f90
+    src/fortio_chunks.f90
     src/fortio_bytes.f90
     src/fortio_netcdf_classic.f90
     src/fortio_netcdf_writer.f90
@@ -128,11 +130,21 @@ if(FORTIO_BUILD_BENCHMARKS)
     target_link_libraries(benchmark_native_netcdf4_deflate
         PRIVATE ${NETCDFF_LINK_FLAGS})
 
+    add_executable(benchmark_fortio_operations benchmark/netcdf_operations.f90)
+    target_link_libraries(benchmark_fortio_operations PRIVATE fortio)
+
+    add_executable(benchmark_native_operations benchmark/netcdf_operations.f90)
+    target_include_directories(benchmark_native_operations
+        PRIVATE "${NETCDFF_INCLUDE_DIR}")
+    target_link_libraries(benchmark_native_operations PRIVATE ${NETCDFF_LINK_FLAGS})
+
     add_executable(benchmark_fortio_netcdf4_threaded
         benchmark/netcdf4_threaded.f90)
     target_link_libraries(benchmark_fortio_netcdf4_threaded
         PRIVATE fortio OpenMP::OpenMP_Fortran)
 
+    # The CMake package of a parallel HDF5 links MPI::MPI_C.
+    find_package(MPI COMPONENTS C QUIET)
     find_package(HDF5 COMPONENTS Fortran REQUIRED)
     add_executable(benchmark_fortio_hdf5 benchmark/hdf5_roundtrip_fortio.f90)
     target_link_libraries(benchmark_fortio_hdf5 PRIVATE fortio)
@@ -203,7 +215,7 @@ if(FORTIO_BUILD_TESTING)
             FORTIO_POSIX_TRANSFER_WRAP_TEST)
         target_link_libraries(test_posix_transfers PRIVATE fortio)
         target_link_options(test_posix_transfers PRIVATE
-            "-Wl,--wrap=pread" "-Wl,--wrap=pwrite")
+            "-Wl,--wrap=pwrite")
         add_test(NAME posix_transfers COMMAND test_posix_transfers)
 
         add_executable(test_hdf5_close_writes test/test_hdf5_close_writes.f90
@@ -313,6 +325,18 @@ if(FORTIO_BUILD_TESTING)
     add_test(NAME hdf5_filtered_read COMMAND test_hdf5_filtered_read
         "${CMAKE_CURRENT_BINARY_DIR}/filtered-oracle"
         "${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/make_hdf5_filtered_oracle.py")
+
+    add_executable(test_netcdf_types test/test_netcdf_types.f90)
+    target_link_libraries(test_netcdf_types PRIVATE fortio)
+    add_test(NAME netcdf_types COMMAND test_netcdf_types
+        "${CMAKE_CURRENT_BINARY_DIR}/types"
+        "${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures")
+
+    add_executable(test_hdf5_boxes test/test_hdf5_boxes.f90)
+    target_link_libraries(test_hdf5_boxes PRIVATE fortio)
+    add_test(NAME hdf5_boxes COMMAND test_hdf5_boxes
+        "${CMAKE_CURRENT_BINARY_DIR}/hdf5-boxes"
+        "${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/make_hdf5_boxes.py")
 
     add_executable(test_hdf5_read test/test_hdf5_read.f90)
     target_link_libraries(test_hdf5_read PRIVATE fortio)

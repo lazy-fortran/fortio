@@ -1,6 +1,10 @@
 module fortio_netcdf_classic
-    use, intrinsic :: iso_fortran_env, only: int8, int16, int32, int64, real32, real64
+    use, intrinsic :: iso_c_binding, only: c_f_pointer, c_loc
+    use, intrinsic :: iso_fortran_env, only: int8, int32, int64, real64
+    use fortio_box, only: copy_box
+    use fortio_byte_order, only: exchange, native_order
     use fortio_bytes, only: byte_reader_t
+    use fortio_h5read, only: h5_element_type_t, convert_real64, decode_int64, H5_INTEGER, H5_FLOAT
     use fortio_status, only: fortio_status_t, FORTIO_EFORMAT, FORTIO_ENOTFOUND, &
         FORTIO_ENOTSUP, FORTIO_ERANGE, FORTIO_ESHAPE, FORTIO_ETYPE
     implicit none
@@ -10,12 +14,17 @@ module fortio_netcdf_classic
     integer(int32), parameter :: NC_VARIABLE = 11
     integer(int32), parameter :: NC_ATTRIBUTE = 12
 
+    integer, parameter :: ANY_RANK = -1
+
     integer, parameter, public :: NC_BYTE = 1
     integer, parameter, public :: NC_CHAR = 2
     integer, parameter, public :: NC_SHORT = 3
     integer, parameter, public :: NC_INT = 4
     integer, parameter, public :: NC_FLOAT = 5
     integer, parameter, public :: NC_DOUBLE = 6
+    !> Types of netCDF-4 only.
+    integer, parameter, public :: NC_UBYTE = 7, NC_USHORT = 8, NC_UINT = 9, NC_INT64 = 10, &
+        NC_UINT64 = 11, NC_STRING = 12
 
     type, public :: classic_dimension_t
         character(len=:), allocatable :: name
@@ -57,17 +66,18 @@ module fortio_netcdf_classic
         procedure :: variable_id => classic_variable_id
         procedure :: dimension_id => classic_dimension_id
         procedure :: variable_shape => classic_variable_shape
+        procedure :: read_r64_box => classic_read_r64_box
+        procedure :: read_i32_box => classic_read_i32_box
+        procedure :: read_text => classic_read_text
         procedure :: read_i32_scalar => classic_read_i32_scalar
         procedure :: read_i32_1 => classic_read_i32_1
-        procedure :: read_char_scalar => classic_read_char_scalar
-        procedure :: read_char_1 => classic_read_char_1
         procedure :: read_r64_scalar => classic_read_r64_scalar
         procedure :: read_r64_1 => classic_read_r64_1
         procedure :: read_r64_2 => classic_read_r64_2
-        procedure :: read_r64_2_into => classic_read_r64_2_into
         procedure :: read_r64_3 => classic_read_r64_3
-        procedure :: read_r64_4 => classic_read_r64_4
     end type classic_file_t
+
+    public :: convert_r64_to_i32, attribute_r64, attribute_i32
 
 contains
 
@@ -176,142 +186,197 @@ contains
         end do
     end function classic_variable_shape
 
+    !> Elements start + 1 to start + count of every dimension, in file order, as numbers.
+    subroutine classic_read_r64_box(this, id, start, count, values, status)
+        class(classic_file_t), intent(inout) :: this
+        integer, intent(in) :: id
+        integer(int64), intent(in) :: start(:), count(:)
+        real(real64), intent(out), contiguous, target :: values(:)
+        type(fortio_status_t), intent(inout) :: status
+        type(h5_element_type_t) :: t
+        integer(int8), allocatable :: raw(:)
+        integer(int8), pointer, contiguous :: bytes(:)
+
+        call number_type(this%variables(id)%type_code, native_order(.true.), t, status)
+        if (.not. status%ok() .or. size(values) == 0) return
+        if (this%variables(id)%type_code == NC_DOUBLE) then
+            call c_f_pointer(c_loc(values), bytes, [8 * size(values, kind=int64)])
+            call read_native(this, id, start, count, bytes, status)
+        else
+            allocate (raw(t%size * size(values, kind=int64)))
+            call read_native(this, id, start, count, raw, status)
+            if (status%ok()) call convert_real64(raw, t, values, status)
+        end if
+    end subroutine classic_read_r64_box
+
+    subroutine classic_read_i32_box(this, id, start, count, values, status)
+        class(classic_file_t), intent(inout) :: this
+        integer, intent(in) :: id
+        integer(int64), intent(in) :: start(:), count(:)
+        integer(int32), intent(out), contiguous, target :: values(:)
+        type(fortio_status_t), intent(inout) :: status
+        type(h5_element_type_t) :: t
+        integer(int8), allocatable :: raw(:)
+        integer(int8), pointer, contiguous :: bytes(:)
+        integer(int64), allocatable :: whole(:)
+        real(real64), allocatable :: numbers(:)
+
+        call number_type(this%variables(id)%type_code, native_order(.true.), t, status)
+        if (.not. status%ok() .or. size(values) == 0) return
+        select case (this%variables(id)%type_code)
+        case (NC_INT)
+            call c_f_pointer(c_loc(values), bytes, [4 * size(values, kind=int64)])
+            call read_native(this, id, start, count, bytes, status)
+        case (NC_BYTE, NC_SHORT)
+            allocate (raw(t%size * size(values, kind=int64)))
+            call read_native(this, id, start, count, raw, status)
+            if (status%ok()) call decode_int64(raw, t, whole, status)
+            if (status%ok()) values = int(whole, int32)
+        case default
+            allocate (numbers(size(values)))
+            call this%read_r64_box(id, start, count, numbers, status)
+            if (status%ok()) call convert_r64_to_i32(numbers, values, status)
+        end select
+    end subroutine classic_read_i32_box
+
+    !> The elements of a numeric netCDF type.
+    subroutine number_type(type_code, little_endian, t, status)
+        integer, intent(in) :: type_code
+        logical, intent(in) :: little_endian
+        type(h5_element_type_t), intent(out) :: t
+        type(fortio_status_t), intent(inout) :: status
+
+        call status%clear()
+        t%size = int(type_width(type_code))
+        t%little_endian = little_endian
+        t%signed = type_code <= NC_DOUBLE .or. type_code == NC_INT64
+        select case (type_code)
+        case (NC_BYTE, NC_SHORT, NC_INT, NC_UBYTE:NC_UINT64)
+            t%class = H5_INTEGER
+        case (NC_FLOAT, NC_DOUBLE)
+            t%class = H5_FLOAT
+        case default
+            call status%set(FORTIO_ETYPE, "variable is not numeric")
+        end select
+    end subroutine number_type
+
+    !> Bytes of the elements of a box in the byte order of this machine.
+    subroutine read_native(this, id, start, count, out, status)
+        class(classic_file_t), intent(inout) :: this
+        integer, intent(in) :: id
+        integer(int64), intent(in) :: start(:), count(:)
+        integer(int8), intent(inout), contiguous :: out(:)
+        type(fortio_status_t), intent(inout) :: status
+        integer(int8), pointer, contiguous :: file(:)
+        integer(int8), allocatable :: swapped(:)
+        integer(int64), allocatable :: shape(:)
+        integer(int64) :: first, bytes, record, record_bytes
+        integer :: width
+
+        shape = this%variable_shape(id)
+        shape = shape(size(shape):1:-1)
+        width = int(type_width(this%variables(id)%type_code))
+        if (.not. this%variables(id)%record_variable) then
+            bytes = product(shape) * width
+            file => this%reader%view(this%variables(id)%begin_offset, bytes, status)
+            if (.not. status%ok()) return
+            if (all(count(2:) == shape(2:)) .and. .not. native_order(.false.)) then
+                ! One run of bytes, exchanged on the way.
+                first = 0
+                if (size(shape) > 0) first = start(1) * (bytes / max(shape(1), 1_int64))
+                call exchange(file(first + 1:first + size(out)), width, out)
+                return
+            end if
+            call copy_box(width, count, file, shape, start, out, count, 0 * start)
+        else
+            ! The records of all record variables follow each other.
+            bytes = product(shape(2:)) * width
+            record_bytes = product(count(2:)) * width
+            do record = 0, count(1) - 1
+                file => this%reader%view(this%variables(id)%begin_offset + &
+                    (start(1) + record) * this%record_size, bytes, status)
+                if (.not. status%ok()) return
+                call copy_box(width, count(2:), file, shape(2:), start(2:), &
+                    out(record * record_bytes + 1:(record + 1) * record_bytes), count(2:), &
+                    0 * start(2:))
+            end do
+        end if
+        if (native_order(.false.) .or. width == 1) return
+        allocate (swapped(size(out, kind=int64)))
+        call exchange(out, width, swapped)
+        out = swapped
+    end subroutine read_native
+
+    !> The variable `name` and its shape in file order.
+    logical function found(this, name, rank, id, shape, status)
+        class(classic_file_t), intent(in) :: this
+        character(len=*), intent(in) :: name
+        integer, intent(in) :: rank
+        integer, intent(out) :: id
+        integer(int64), allocatable, intent(out) :: shape(:)
+        type(fortio_status_t), intent(inout) :: status
+
+        call status%clear()
+        found = .false.
+        id = this%variable_id(name)
+        if (id == 0) then
+            call status%set(FORTIO_ENOTFOUND, "variable not found: "//trim(name))
+            return
+        end if
+        shape = this%variable_shape(id)
+        shape = shape(size(shape):1:-1)
+        found = rank == ANY_RANK .or. size(shape) == rank
+        if (.not. found) call status%set(FORTIO_ESHAPE, "variable has another rank")
+    end function found
+
     subroutine classic_read_i32_scalar(this, name, value, status)
         class(classic_file_t), intent(inout) :: this
         character(len=*), intent(in) :: name
         integer(int32), intent(out) :: value
         type(fortio_status_t), intent(inout) :: status
-        integer(int32), allocatable :: values(:)
+        integer(int64), allocatable :: shape(:)
+        integer(int32) :: values(1)
+        integer :: id
 
-        call this%read_i32_1(name, values, status)
-        if (.not. status%ok()) return
-        if (size(values) /= 1) then
+        if (.not. found(this, name, ANY_RANK, id, shape, status)) return
+        if (product(shape) /= 1) then
             call status%set(FORTIO_ESHAPE, "variable is not scalar")
             return
         end if
-        value = values(1)
+        call this%read_i32_box(id, 0 * shape, shape, values, status)
+        if (status%ok()) value = values(1)
     end subroutine classic_read_i32_scalar
 
+    !> All elements of a variable of any rank.
     subroutine classic_read_i32_1(this, name, values, status)
         class(classic_file_t), intent(inout) :: this
         character(len=*), intent(in) :: name
         integer(int32), allocatable, intent(out) :: values(:)
         type(fortio_status_t), intent(inout) :: status
-        integer(int8) :: value_i8
-        integer(int16) :: value_i16
-        real(real32) :: value_r32
-        real(real64) :: value_r64
-        integer :: variable_id, i
+        integer(int64), allocatable :: shape(:)
+        integer :: id
 
-        call status%clear()
-        variable_id = this%variable_id(name)
-        if (variable_id == 0) then
-            call status%set(FORTIO_ENOTFOUND, "variable not found: "//trim(name))
-            return
-        end if
-        allocate(values(this%variables(variable_id)%element_count))
-        call seek_variable(this, variable_id, status)
-        if (.not. status%ok()) return
-        select case (this%variables(variable_id)%type_code)
-        case (NC_BYTE)
-            do i = 1, size(values)
-                call this%reader%read_i8(value_i8, status)
-                if (.not. status%ok()) return
-                values(i) = int(value_i8, int32)
-            end do
-        case (NC_SHORT)
-            do i = 1, size(values)
-                call this%reader%read_be_i16(value_i16, status)
-                if (.not. status%ok()) return
-                values(i) = int(value_i16, int32)
-            end do
-        case (NC_INT)
-            do i = 1, size(values)
-                call this%reader%read_be_i32(values(i), status)
-                if (.not. status%ok()) return
-            end do
-        case (NC_FLOAT)
-            do i = 1, size(values)
-                call this%reader%read_be_r32(value_r32, status)
-                if (.not. status%ok()) return
-                call convert_r64_to_i32(real(value_r32, real64), values(i), status)
-                if (.not. status%ok()) return
-            end do
-        case (NC_DOUBLE)
-            do i = 1, size(values)
-                call this%reader%read_be_r64(value_r64, status)
-                if (.not. status%ok()) return
-                call convert_r64_to_i32(value_r64, values(i), status)
-                if (.not. status%ok()) return
-            end do
-        case default
-            call status%set(FORTIO_ETYPE, "variable cannot be converted to integer")
-        end select
+        if (.not. found(this, name, ANY_RANK, id, shape, status)) return
+        allocate (values(product(shape)))
+        call this%read_i32_box(id, 0 * shape, shape, values, status)
     end subroutine classic_read_i32_1
-
-    subroutine classic_read_char_scalar(this, name, value, status)
-        class(classic_file_t), intent(inout) :: this
-        character(len=*), intent(in) :: name
-        character(len=*), intent(out) :: value
-        type(fortio_status_t), intent(inout) :: status
-        character(len=1) :: temporary(1)
-
-        if (len(value) /= 1) then
-            call status%set(FORTIO_ESHAPE, "character scalar must have length one")
-            return
-        end if
-        call this%read_char_1(name, temporary, status)
-        if (status%ok()) value = temporary(1)
-    end subroutine classic_read_char_scalar
-
-    subroutine classic_read_char_1(this, name, values, status)
-        class(classic_file_t), intent(inout) :: this
-        character(len=*), intent(in) :: name
-        character(len=*), intent(out) :: values(:)
-        type(fortio_status_t), intent(inout) :: status
-        integer(int8) :: byte
-        integer :: variable_id, i, j
-
-        call status%clear()
-        variable_id = this%variable_id(name)
-        if (variable_id == 0) then
-            call status%set(FORTIO_ENOTFOUND, "variable not found: "//trim(name))
-            return
-        end if
-        if (this%variables(variable_id)%type_code /= NC_CHAR) then
-            call status%set(FORTIO_ETYPE, "variable is not character data")
-            return
-        end if
-        if (len(values)*size(values, kind=int64) /= &
-            this%variables(variable_id)%element_count) then
-            call status%set(FORTIO_ESHAPE, "character destination shape mismatch")
-            return
-        end if
-        call seek_variable(this, variable_id, status)
-        if (.not. status%ok()) return
-        do i = 1, size(values)
-            do j = 1, len(values)
-                call this%reader%read_i8(byte, status)
-                if (.not. status%ok()) return
-                values(i)(j:j) = achar(byte_unsigned(byte))
-            end do
-        end do
-    end subroutine classic_read_char_1
 
     subroutine classic_read_r64_scalar(this, name, value, status)
         class(classic_file_t), intent(inout) :: this
         character(len=*), intent(in) :: name
         real(real64), intent(out) :: value
         type(fortio_status_t), intent(inout) :: status
-        real(real64), allocatable :: values(:)
+        integer(int64), allocatable :: shape(:)
+        real(real64) :: values(1)
+        integer :: id
 
-        call read_r64_flat(this, name, values, status)
-        if (.not. status%ok()) return
-        if (size(values) /= 1) then
+        if (.not. found(this, name, ANY_RANK, id, shape, status)) return
+        if (product(shape) /= 1) then
             call status%set(FORTIO_ESHAPE, "variable is not scalar")
             return
         end if
-        value = values(1)
+        call this%read_r64_box(id, 0 * shape, shape, values, status)
+        if (status%ok()) value = values(1)
     end subroutine classic_read_r64_scalar
 
     subroutine classic_read_r64_1(this, name, values, status)
@@ -320,19 +385,11 @@ contains
         real(real64), allocatable, intent(out) :: values(:)
         type(fortio_status_t), intent(inout) :: status
         integer(int64), allocatable :: shape(:)
-        integer :: variable_id
+        integer :: id
 
-        variable_id = this%variable_id(name)
-        if (variable_id == 0) then
-            call status%set(FORTIO_ENOTFOUND, "variable not found: "//trim(name))
-            return
-        end if
-        shape = this%variable_shape(variable_id)
-        if (size(shape) /= 1) then
-            call status%set(FORTIO_ESHAPE, "variable rank does not match rank 1")
-            return
-        end if
-        call read_r64_flat(this, name, values, status)
+        if (.not. found(this, name, 1, id, shape, status)) return
+        allocate (values(shape(1)))
+        call this%read_r64_box(id, 0 * shape, shape, values, status)
     end subroutine classic_read_r64_1
 
     subroutine classic_read_r64_2(this, name, values, status)
@@ -340,178 +397,97 @@ contains
         character(len=*), intent(in) :: name
         real(real64), allocatable, target, intent(out) :: values(:, :)
         type(fortio_status_t), intent(inout) :: status
-        real(real64), pointer :: flat(:)
+        real(real64), pointer, contiguous :: flat(:)
         integer(int64), allocatable :: shape(:)
-        integer :: variable_id
+        integer :: id
 
-        variable_id = this%variable_id(name)
-        if (variable_id == 0) then
-            call status%set(FORTIO_ENOTFOUND, "variable not found: "//trim(name))
-            return
-        end if
-        shape = this%variable_shape(variable_id)
-        if (size(shape) /= 2) then
-            call status%set(FORTIO_ESHAPE, "variable rank does not match rank 2")
-            return
-        end if
-        allocate(values(shape(1), shape(2)))
+        if (.not. found(this, name, 2, id, shape, status)) return
+        allocate (values(shape(2), shape(1)))
         flat(1:size(values)) => values
-        call read_r64_values(this, variable_id, flat, status)
+        call this%read_r64_box(id, 0 * shape, shape, flat, status)
     end subroutine classic_read_r64_2
-
-    subroutine classic_read_r64_2_into(this, name, values, status)
-        class(classic_file_t), intent(inout) :: this
-        character(len=*), intent(in) :: name
-        real(real64), contiguous, target, intent(out) :: values(:, :)
-        type(fortio_status_t), intent(inout) :: status
-        real(real64), pointer :: flat(:)
-        integer(int64), allocatable :: variable_shape(:)
-        integer :: variable_id
-
-        variable_id = this%variable_id(name)
-        if (variable_id == 0) then
-            call status%set(FORTIO_ENOTFOUND, "variable not found: "//trim(name))
-            return
-        end if
-        variable_shape = this%variable_shape(variable_id)
-        if (size(variable_shape) /= 2) then
-            call status%set(FORTIO_ESHAPE, "variable rank does not match rank 2")
-            return
-        end if
-        if (any(variable_shape /= int(shape(values), int64))) then
-            call status%set(FORTIO_ESHAPE, "variable shape does not match destination")
-            return
-        end if
-        flat(1:size(values)) => values
-        call read_r64_values(this, variable_id, flat, status)
-    end subroutine classic_read_r64_2_into
 
     subroutine classic_read_r64_3(this, name, values, status)
         class(classic_file_t), intent(inout) :: this
         character(len=*), intent(in) :: name
-        real(real64), allocatable, intent(out) :: values(:, :, :)
+        real(real64), allocatable, target, intent(out) :: values(:, :, :)
         type(fortio_status_t), intent(inout) :: status
-        real(real64), allocatable :: flat(:)
+        real(real64), pointer, contiguous :: flat(:)
         integer(int64), allocatable :: shape(:)
-        integer :: variable_id
+        integer :: id
 
-        variable_id = this%variable_id(name)
-        if (variable_id == 0) then
-            call status%set(FORTIO_ENOTFOUND, "variable not found: "//trim(name))
-            return
-        end if
-        shape = this%variable_shape(variable_id)
-        if (size(shape) /= 3) then
-            call status%set(FORTIO_ESHAPE, "variable rank does not match rank 3")
-            return
-        end if
-        call read_r64_flat(this, name, flat, status)
-        if (.not. status%ok()) return
-        allocate(values(shape(1), shape(2), shape(3)))
-        values = reshape(flat, [int(shape(1)), int(shape(2)), int(shape(3))])
+        if (.not. found(this, name, 3, id, shape, status)) return
+        allocate (values(shape(3), shape(2), shape(1)))
+        flat(1:size(values)) => values
+        call this%read_r64_box(id, 0 * shape, shape, flat, status)
     end subroutine classic_read_r64_3
 
-    subroutine classic_read_r64_4(this, name, values, status)
+    !> All characters of a character variable, those of one string together.
+    subroutine classic_read_text(this, id, text, status)
         class(classic_file_t), intent(inout) :: this
-        character(len=*), intent(in) :: name
-        real(real64), allocatable, intent(out) :: values(:, :, :, :)
+        integer, intent(in) :: id
+        character(len=:), allocatable, intent(out) :: text
         type(fortio_status_t), intent(inout) :: status
-        real(real64), allocatable :: flat(:)
         integer(int64), allocatable :: shape(:)
-        integer :: variable_id
+        integer(int8), allocatable :: bytes(:)
+        integer :: i
 
-        variable_id = this%variable_id(name)
-        if (variable_id == 0) then
-            call status%set(FORTIO_ENOTFOUND, "variable not found: "//trim(name))
+        if (this%variables(id)%type_code /= NC_CHAR) then
+            call status%set(FORTIO_ETYPE, "variable is not character data")
             return
         end if
-        shape = this%variable_shape(variable_id)
-        if (size(shape) /= 4) then
-            call status%set(FORTIO_ESHAPE, "variable rank does not match rank 4")
-            return
-        end if
-        call read_r64_flat(this, name, flat, status)
-        if (.not. status%ok()) return
-        allocate(values(shape(1), shape(2), shape(3), shape(4)))
-        values = reshape(flat, [int(shape(1)), int(shape(2)), int(shape(3)), int(shape(4))])
-    end subroutine classic_read_r64_4
-
-    subroutine read_r64_flat(this, name, values, status)
-        class(classic_file_t), intent(inout) :: this
-        character(len=*), intent(in) :: name
-        real(real64), allocatable, intent(out) :: values(:)
-        type(fortio_status_t), intent(inout) :: status
-        integer :: variable_id
-
+        shape = this%variable_shape(id)
+        shape = shape(size(shape):1:-1)
+        allocate (bytes(product(shape)))
         call status%clear()
-        variable_id = this%variable_id(name)
-        if (variable_id == 0) then
-            call status%set(FORTIO_ENOTFOUND, "variable not found: "//trim(name))
-            return
-        end if
-        allocate(values(this%variables(variable_id)%element_count))
-        call read_r64_values(this, variable_id, values, status)
-    end subroutine read_r64_flat
+        if (size(bytes) > 0) call read_native(this, id, 0 * shape, shape, bytes, status)
+        if (.not. status%ok()) return
+        allocate (character(len=size(bytes)) :: text)
+        do i = 1, size(bytes)
+            text(i:i) = achar(byte_unsigned(bytes(i)))
+        end do
+    end subroutine classic_read_text
 
-    subroutine read_r64_values(this, variable_id, values, status)
-        class(classic_file_t), intent(inout) :: this
-        integer, intent(in) :: variable_id
+    !> The numbers of an attribute.
+    subroutine attribute_r64(attribute, values, status)
+        type(classic_attribute_t), intent(in) :: attribute
         real(real64), intent(out) :: values(:)
         type(fortio_status_t), intent(inout) :: status
-        integer :: i
-        real(real32) :: value_r32
-        integer(int8) :: value_i8
-        integer(int16) :: value_i16
-        integer(int32) :: value_i32
+        type(h5_element_type_t) :: t
 
-        call status%clear()
-        call seek_variable(this, variable_id, status)
-        if (.not. status%ok()) return
-        select case (this%variables(variable_id)%type_code)
-        case (NC_BYTE)
-            do i = 1, size(values)
-                call this%reader%read_i8(value_i8, status)
-                if (.not. status%ok()) return
-                values(i) = real(value_i8, real64)
-            end do
-        case (NC_SHORT)
-            do i = 1, size(values)
-                call this%reader%read_be_i16(value_i16, status)
-                if (.not. status%ok()) return
-                values(i) = real(value_i16, real64)
-            end do
-        case (NC_DOUBLE)
-            call this%reader%read_be_r64_array(values, status)
-        case (NC_FLOAT)
-            do i = 1, size(values)
-                call this%reader%read_be_r32(value_r32, status)
-                if (.not. status%ok()) return
-                values(i) = real(value_r32, real64)
-            end do
-        case (NC_INT)
-            do i = 1, size(values)
-                call this%reader%read_be_i32(value_i32, status)
-                if (.not. status%ok()) return
-                values(i) = real(value_i32, real64)
-            end do
-        case default
-            call status%set(FORTIO_ETYPE, "variable cannot be converted to real64")
-        end select
-    end subroutine read_r64_values
+        call number_type(attribute%type_code, .false., t, status)
+        if (status%ok()) call convert_real64(attribute%bytes, t, values, status)
+    end subroutine attribute_r64
 
-    subroutine convert_r64_to_i32(value, converted, status)
-        use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
-        real(real64), intent(in) :: value
-        integer(int32), intent(out) :: converted
+    subroutine attribute_i32(attribute, values, status)
+        type(classic_attribute_t), intent(in) :: attribute
+        integer(int32), intent(out) :: values(:)
         type(fortio_status_t), intent(inout) :: status
-        real(real64), parameter :: minimum = real(-huge(0_int32) - 1_int32, real64)
-        real(real64), parameter :: maximum = real(huge(0_int32), real64)
+        type(h5_element_type_t) :: t
+        integer(int64), allocatable :: whole(:)
 
-        if (.not. ieee_is_finite(value) .or. value < minimum .or. value > maximum) then
+        call number_type(attribute%type_code, .false., t, status)
+        if (status%ok()) call decode_int64(attribute%bytes, t, whole, status)
+        if (.not. status%ok()) return
+        if (any(whole > huge(1_int32) .or. whole < -huge(1_int32) - 1_int64)) then
+            call status%set(FORTIO_ERANGE, "attribute does not fit 32-bit integers")
+            return
+        end if
+        values = int(whole, int32)
+    end subroutine attribute_i32
+
+    !> Numbers without their fraction.
+    subroutine convert_r64_to_i32(values, converted, status)
+        real(real64), intent(in) :: values(:)
+        integer(int32), intent(out) :: converted(:)
+        type(fortio_status_t), intent(inout) :: status
+
+        ! Not a number fails the comparison too.
+        if (.not. all(abs(values + 0.5_real64) <= 2147483647.5_real64)) then
             call status%set(FORTIO_ERANGE, "numeric value is outside integer range")
             return
         end if
-        converted = int(value, int32)
+        converted = int(values, int32)
     end subroutine convert_r64_to_i32
 
     subroutine read_dimensions(this, status)
@@ -587,14 +563,15 @@ contains
             call this%reader%read_be_i32(value_size, status)
             if (.not. status%ok()) return
             this%variables(i)%value_size = unsigned_i32(value_size)
-            if (this%version == 1) then
+            begin_64 = 0
+            if (this%version == 2) then
                 call this%reader%read_be_i32(begin_32, status)
-                begin_64 = unsigned_i32(begin_32)
-            else
-                call this%reader%read_be_i64(begin_64, status)
+                if (.not. status%ok()) return
+                begin_64 = ishft(unsigned_i32(begin_32), 32)
             end if
+            call this%reader%read_be_i32(begin_32, status)
             if (.not. status%ok()) return
-            this%variables(i)%begin_offset = begin_64
+            this%variables(i)%begin_offset = begin_64 + unsigned_i32(begin_32)
         end do
     end subroutine read_variables
 
@@ -602,9 +579,10 @@ contains
         class(classic_file_t), intent(inout) :: this
         type(fortio_status_t), intent(inout) :: status
         integer(int64), allocatable :: shape(:)
-        integer :: i
+        integer :: i, last
 
         call status%clear()
+        last = 0
         this%record_size = 0_int64
         do i = 1, size(this%variables)
             shape = this%variable_shape(i)
@@ -615,8 +593,16 @@ contains
             end if
             if (this%variables(i)%record_variable) then
                 this%record_size = this%record_size + this%variables(i)%value_size
+                last = i
             end if
         end do
+        if (last == 0) return
+        ! The records of a single record variable are not padded to four bytes.
+        if (count(this%variables%record_variable) == 1) then
+            shape = this%variable_shape(last)
+            this%record_size = product(shape(:size(shape) - 1)) * &
+                type_width(this%variables(last)%type_code)
+        end if
     end subroutine finalize_variable_layout
 
     subroutine read_attributes(reader, attributes, status)
@@ -652,7 +638,7 @@ contains
             attributes(i)%type_code = type_code
             attributes(i)%element_count = element_count
             bytes = int(element_count, int64)*type_width(type_code)
-            if (bytes < 0) then
+            if (bytes < 0 .or. type_code > NC_DOUBLE) then
                 call status%set(FORTIO_EFORMAT, "invalid NetCDF attribute")
                 return
             end if
@@ -687,20 +673,6 @@ contains
         call reader%seek(reader%position + padded_size(int(length, int64)) - length)
     end subroutine read_name
 
-    subroutine seek_variable(this, variable_id, status)
-        class(classic_file_t), intent(inout) :: this
-        integer, intent(in) :: variable_id
-        type(fortio_status_t), intent(inout) :: status
-
-        call status%clear()
-        if (this%variables(variable_id)%record_variable .and. this%record_count > 1) then
-            call status%set(FORTIO_ENOTSUP, &
-                "multi-record variables require strided record reads")
-            return
-        end if
-        call this%reader%seek(this%variables(variable_id)%begin_offset + 1_int64)
-    end subroutine seek_variable
-
     subroutine close_after_error(this)
         class(classic_file_t), intent(inout) :: this
         type(fortio_status_t) :: ignored
@@ -730,13 +702,13 @@ contains
         integer, intent(in) :: type_code
 
         select case (type_code)
-        case (NC_BYTE, NC_CHAR)
+        case (NC_BYTE, NC_CHAR, NC_UBYTE)
             type_width = 1
-        case (NC_SHORT)
+        case (NC_SHORT, NC_USHORT)
             type_width = 2
-        case (NC_INT, NC_FLOAT)
+        case (NC_INT, NC_FLOAT, NC_UINT)
             type_width = 4
-        case (NC_DOUBLE)
+        case (NC_DOUBLE, NC_INT64, NC_UINT64)
             type_width = 8
         case default
             type_width = -1

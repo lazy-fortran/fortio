@@ -1,6 +1,15 @@
 # Changelog
 
 ## Unreleased
+- Read HDF5 and NetCDF-4 files through one reader, which covers every chunk
+  index, integer width and byte order and reads only the requested block.
+- Give `nf90_get_var` the default `start` and `count` of netcdf-fortran, and
+  read slices into arrays of lower rank.
+- Read CDF files with several record variables, whose values were mixed up.
+- Return `NF90_ERANGE` for integers that do not fit the destination.
+- Report a damaged chunk or checksum as an error.
+- Make the components of `hdf5_file_t` private. `fortio_get_vara_r64` and
+  `fortio_get_vara_i32` replace `fortio_get_var_flat`.
 - Compile with nvfortran and read and write correct files there.
 - Read scalar variable-length HDF5 strings.
 - Read HDF5 datasets stored in any number of chunks with a version-1 index.

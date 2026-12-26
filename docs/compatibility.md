@@ -19,8 +19,7 @@ an error; they must not silently degrade the file.
 | HDF5 superblock 0 input | yes | no | Legacy object headers and symbol-table groups |
 | Legacy one-element integer scalars | yes | no | Rank-1 length-one datasets read as scalars |
 | HDF5 single-chunk datasets | yes | yes | Shuffle and Deflate supported |
-| HDF5 multi-chunk datasets | yes | no | Version-1 index, the default of the HDF5 library, with all chunks written |
-| General HDF5 chunk indexes | yes | no | Read through `fortio_h5read` |
+| HDF5 multi-chunk datasets | yes | no | Every chunk index of the HDF5 library, chunks not written read as the fill value |
 | CDF-5 | no | no | No downstream requirement |
 
 ## General HDF5 reader
@@ -45,7 +44,13 @@ The `netcdf` module provides the required overloads of:
   dimensions, variables and attributes; a group sees the dimensions of the
   groups above it, as in netCDF-C;
 - whole-variable and required hyperslab `nf90_get_var`/`nf90_put_var`,
-  including character variables of classic and NetCDF-4 files;
+  including character variables of classic and NetCDF-4 files. `start`
+  defaults to 1 and `count` to the shape of the destination, and a destination
+  of lower rank takes a slice, as in netcdf-fortran. A read touches only the
+  chunks or file ranges that hold the requested block. Integers wider than the
+  destination return `NF90_ERANGE` if a value does not fit;
+- every numeric type of both formats on input, including unsigned and 64-bit
+  integers, converted to `integer(int32)` or `real(real64)`;
 - `nf90_def_var_deflate` and `nf90_def_var_chunking` for the whole-variable
   chunk layout; a chunk grid smaller than the variable returns
   `NF90_ENOTSUPPORT`;
@@ -66,8 +71,7 @@ netCDF-C's names, signatures and constants in `include/netcdf.h`: `nc_open`,
 `nc_put_att_text`, `nc_put_att_double`, `nc_get_att_text`,
 `nc_get_att_int`, `nc_get_att_double`, `nc_put_var_double`,
 `nc_get_var_double`, `nc_get_vara_double`, `nc_get_vara_int`,
-`nc_put_var_text` and `nc_get_var_text`. A hyperslab read reads the whole
-variable and returns the requested block. Linking it
+`nc_put_var_text` and `nc_get_var_text`. Linking it
 instead of the netCDF C library needs no source change. Text attributes lose
 trailing blanks. The fpm build does not include it, so fpm users never get
 the `nc_*` names.
@@ -89,9 +93,7 @@ datasets, append, copy, replacement, and deletion. MEPHIT's required
 `h5ltget_dataset_info_f` call is supplied by the `h5lt` module.
 
 Legacy superblock-0 files use version-1 object headers and symbol-table
-groups. Fortio reads their numeric contiguous datasets and ignores unsupported
-variable-length attributes such as the `unit` attributes produced by the
-supplier NEO-2 files. The values and shapes remain available to the reader.
+groups, which the same reader handles.
 
 The underlying HDF5 engine additionally exposes object description, child
 listing, existence checks, 64-bit integer arrays, and the complex array ranks
@@ -103,7 +105,7 @@ the ITP files.
 - full HDF5 or netcdf-fortran API compatibility;
 - arbitrary HDF5 compound types and variable-length types other than scalar strings;
 - external, soft, and virtual links;
-- arbitrary chunk indexes and plugin filters;
+- filters other than Deflate, shuffle and Fletcher-32;
 - HDF5 dense attribute storage when writing: a NetCDF-4 attribute above the
   65535 bytes of one object header message is rejected by `nf90_put_att`
   (`NF90_ENOTSUPPORT`); large text belongs in a character variable;
