@@ -12,7 +12,7 @@ module netcdf
     use fortio_status, only: fortio_status_t, FORTIO_SUCCESS, FORTIO_ENOTFOUND, &
         FORTIO_ESTATE, FORTIO_ENOTSUP, FORTIO_ESHAPE, FORTIO_EEXIST, &
         FORTIO_EIO, FORTIO_EFORMAT, FORTIO_ERANGE, FORTIO_ETYPE
-    use fortio_posix, only: handle_table_lock, handle_table_unlock
+    use fortio_locks, only: handle_table_lock, handle_table_unlock
     implicit none
     private
 

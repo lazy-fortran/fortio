@@ -1,17 +1,16 @@
 module fortio_bytes
-    use, intrinsic :: iso_c_binding, only: c_associated, c_f_pointer, c_int, c_int64_t, c_loc, &
-        c_null_char, c_null_ptr, c_ptr, c_size_t
+    use, intrinsic :: iso_c_binding, only: c_f_pointer, c_loc
     use, intrinsic :: iso_fortran_env, only: int8, int32, int64, real64
     use fortio_byte_order, only: exchange, native_order
-    use fortio_posix, only: mapped_close, mapped_open, mapped_view, posix_close, &
-        posix_create_write, posix_open_read, posix_open_write, posix_pwrite, posix_truncate
     use fortio_status, only: fortio_status_t, FORTIO_EIO
+    use fortstd_status, only: status_t
+    use fortstd_system, only: file_t, file_map_t, file_open, file_close, file_map, file_unmap, &
+        file_resize, file_write_from, OPEN_READ, OPEN_WRITE, CREATE_OR_EMPTY
     implicit none
     private
 
     type, public :: byte_reader_t
-        integer(c_int) :: descriptor = -1_c_int
-        type(c_ptr) :: mapping = c_null_ptr
+        type(file_map_t) :: map
         integer(int64) :: position = 1_int64
     contains
         procedure :: open => reader_open
@@ -23,7 +22,8 @@ module fortio_bytes
     end type byte_reader_t
 
     type, public :: byte_writer_t
-        integer(c_int) :: descriptor = -1_c_int
+        type(file_t) :: file
+        logical :: opened = .false.
         integer(int64) :: position = 1_int64
     contains
         procedure :: open => writer_open
@@ -49,12 +49,11 @@ contains
         class(byte_writer_t), intent(inout) :: this
         character(len=*), intent(in) :: path
         type(fortio_status_t), intent(inout) :: status
-        call status%clear()
-        this%descriptor = posix_create_write(trim(path)//c_null_char)
-        if (this%descriptor < 0_c_int) then
-            call status%set(FORTIO_EIO, "POSIX create failed")
-            return
-        end if
+        type(status_t) :: outcome
+
+        call file_open(this%file, trim(path), OPEN_WRITE, outcome, creation=CREATE_OR_EMPTY)
+        call report(status, outcome)
+        this%opened = status%ok()
         this%position = 1_int64
     end subroutine writer_open
 
@@ -62,30 +61,28 @@ contains
         class(byte_writer_t), intent(inout) :: this
         character(len=*), intent(in) :: path
         type(fortio_status_t), intent(inout) :: status
+        type(status_t) :: outcome
 
-        call status%clear()
-        if (this%descriptor >= 0_c_int) then
+        if (this%opened) then
             call status%set(FORTIO_EIO, "cannot reopen an open file")
             return
         end if
-        this%descriptor = posix_open_write(trim(path)//c_null_char)
-        if (this%descriptor < 0_c_int) then
-            call status%set(FORTIO_EIO, "POSIX open failed")
-            return
-        end if
+        call file_open(this%file, trim(path), OPEN_WRITE, outcome)
+        call report(status, outcome)
+        this%opened = status%ok()
         this%position = 1_int64
     end subroutine writer_reopen
 
     subroutine writer_close(this, status)
         class(byte_writer_t), intent(inout) :: this
         type(fortio_status_t), intent(inout) :: status
-        integer(c_int) :: io_status
+        type(status_t) :: outcome
 
         call status%clear()
-        if (this%descriptor < 0_c_int) return
-        io_status = posix_close(this%descriptor)
-        if (io_status /= 0_c_int) call status%set(FORTIO_EIO, "POSIX close failed")
-        this%descriptor = -1_c_int
+        if (.not. this%opened) return
+        call file_close(this%file, outcome)
+        call report(status, outcome)
+        this%opened = .false.
         this%position = 1_int64
     end subroutine writer_close
 
@@ -93,22 +90,19 @@ contains
         class(byte_writer_t), intent(inout) :: this
         type(fortio_status_t), intent(inout) :: status
         integer(int64), intent(in), optional :: length
-        integer(c_int) :: io_status
-        integer(c_int64_t) :: target_length
+        type(status_t) :: outcome
+        integer(int64) :: target_length
 
         call status%clear()
-        if (this%descriptor < 0_c_int) then
+        if (.not. this%opened) then
             call status%set(FORTIO_EIO, "cannot reset a closed file")
             return
         end if
-        target_length = 0_c_int64_t
-        if (present(length)) target_length = int(length, c_int64_t)
-        io_status = posix_truncate(this%descriptor, target_length)
-        if (io_status /= 0_c_int) then
-            call status%set(FORTIO_EIO, "file truncate failed")
-            return
-        end if
-        this%position = 1_int64
+        target_length = 0_int64
+        if (present(length)) target_length = length
+        call file_resize(this%file, target_length, outcome)
+        call report(status, outcome)
+        if (status%ok()) this%position = 1_int64
     end subroutine writer_reset
 
     subroutine writer_seek(this, position)
@@ -122,18 +116,23 @@ contains
         class(byte_writer_t), intent(inout) :: this
         integer(int8), contiguous, target, intent(in) :: values(:)
         type(fortio_status_t), intent(inout) :: status
-        integer(c_int64_t) :: byte_count, bytes_written
+        type(status_t) :: outcome
 
         call status%clear()
-        byte_count = size(values, kind=c_int64_t)
-        bytes_written = posix_pwrite(this%descriptor, c_loc(values), &
-            int(byte_count, c_size_t), int(this%position - 1_int64, c_int64_t))
-        if (bytes_written /= byte_count) then
-            call status%set(FORTIO_EIO, "POSIX write returned incomplete data")
-            return
-        end if
-        this%position = this%position + int(byte_count, int64)
+        if (size(values) == 0) return
+        call file_write_from(this%file, this%position - 1, c_loc(values), &
+            size(values, kind=int64), outcome)
+        call report(status, outcome)
+        if (status%ok()) this%position = this%position + size(values, kind=int64)
     end subroutine writer_write_bytes
+
+    subroutine report(status, outcome)
+        type(fortio_status_t), intent(inout) :: status
+        type(status_t), intent(in) :: outcome
+
+        call status%clear()
+        if (.not. outcome%ok()) call status%set(FORTIO_EIO, outcome%message)
+    end subroutine report
 
     subroutine writer_write_be_i32(this, value, status)
         class(byte_writer_t), intent(inout) :: this
@@ -204,34 +203,25 @@ contains
         class(byte_reader_t), intent(inout) :: this
         character(len=*), intent(in) :: path
         type(fortio_status_t), intent(inout) :: status
-        integer :: io_status
+        type(file_t) :: file
+        type(status_t) :: outcome, closing
 
-        call status%clear()
-        this%descriptor = posix_open_read(trim(path)//c_null_char)
-        if (this%descriptor < 0_c_int) then
-            call status%set(FORTIO_EIO, "POSIX open failed")
-            return
+        call file_open(file, trim(path), OPEN_READ, outcome)
+        if (outcome%ok()) then
+            call file_map(file, this%map, outcome)
+            call file_close(file, closing)
         end if
-        this%mapping = mapped_open(this%descriptor)
-        if (.not. c_associated(this%mapping)) then
-            io_status = posix_close(this%descriptor)
-            this%descriptor = -1_c_int
-            call status%set(FORTIO_EIO, "memory mapping failed")
-            return
-        end if
+        call report(status, outcome)
         this%position = 1_int64
     end subroutine reader_open
 
     subroutine reader_close(this, status)
         class(byte_reader_t), intent(inout) :: this
         type(fortio_status_t), intent(inout) :: status
-        integer :: io_status
+        type(status_t) :: outcome
 
-        call status%clear()
-        if (c_associated(this%mapping)) io_status = mapped_close(this%mapping)
-        if (this%descriptor >= 0_c_int) io_status = posix_close(this%descriptor)
-        this%descriptor = -1_c_int
-        this%mapping = c_null_ptr
+        call file_unmap(this%map, outcome)
+        call report(status, outcome)
         this%position = 1_int64
     end subroutine reader_close
 
@@ -248,24 +238,20 @@ contains
         integer(int64), intent(in) :: offset, length
         type(fortio_status_t), intent(inout) :: status
         integer(int8), pointer, contiguous :: bytes(:)
-        integer(int8), pointer, contiguous :: file(:)
-        integer(c_int64_t) :: file_length
-        type(c_ptr) :: address
 
         call status%clear()
         bytes => null()
-        address = mapped_view(this%mapping, file_length)
-        if (offset < 0 .or. length < 0 .or. offset > file_length - length) then
+        if (offset < 0 .or. length < 0 .or. &
+            offset > size(this%map%bytes, kind=int64) - length) then
             call status%set(FORTIO_EIO, "the data end after the file")
             return
         end if
-        call c_f_pointer(address, file, [file_length])
         if (length == 0) then
-            bytes => file(1:0)
+            bytes => this%map%bytes(1:0)
             return
         end if
         ! nvfortran 26.11 loses the offset of a section of a contiguous pointer.
-        call c_f_pointer(c_loc(file(offset + 1)), bytes, [length])
+        call c_f_pointer(c_loc(this%map%bytes(offset + 1)), bytes, [length])
     end function reader_view
 
     subroutine reader_read_bytes(this, values, status)

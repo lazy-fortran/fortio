@@ -1,6 +1,9 @@
 # Changelog
 
 ## Unreleased
+- Compress and decompress with fortzip, and use files and threads from
+  fortstd. Both are new build dependencies.
+- Read the chunks of a dataset on several threads.
 - Read HDF5 and NetCDF-4 files through one reader, which covers every chunk
   index, integer width and byte order and reads only the requested block.
 - Give `nf90_get_var` the default `start` and `count` of netcdf-fortran, and

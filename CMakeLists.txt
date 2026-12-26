@@ -33,17 +33,67 @@ if(CMAKE_Fortran_COMPILER_ID MATCHES "NVHPC|PGI")
     add_compile_options($<$<COMPILE_LANGUAGE:Fortran>:-Mbackslash>)
 endif()
 
+# Standard allocatable assignment, which some consumers, libneo among them, switch
+# off for the whole project, and local variables of its own for every concurrent call.
+function(fortio_language_options target)
+    if(CMAKE_Fortran_COMPILER_ID STREQUAL "GNU")
+        target_compile_options(${target} PRIVATE
+            $<$<COMPILE_LANGUAGE:Fortran>:-frealloc-lhs -frecursive>)
+    elseif(CMAKE_Fortran_COMPILER_ID MATCHES "NVHPC|PGI")
+        target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:Fortran>:-Mrecursive>)
+    endif()
+endfunction()
+
+# fortstd: files, memory maps and threads. Pinned to the revision in fpm.toml.
+include(FetchContent)
+find_package(fortstd CONFIG QUIET)
+if(NOT fortstd_FOUND AND NOT TARGET fortstd)
+    if(NOT DEFINED FORTSTD_INSTALL)
+        set(FORTSTD_INSTALL "${FORTIO_INSTALL}")
+    endif()
+    if(NOT DEFINED FORTSTD_BUILD_TESTS)
+        set(FORTSTD_BUILD_TESTS OFF)
+    endif()
+    FetchContent_Declare(fortstd
+        GIT_REPOSITORY https://github.com/lazy-fortran/fortstd.git
+        GIT_TAG 05894b96ffd42c3902e520ae332535225bc4b92b
+        GIT_SHALLOW FALSE
+    )
+    FetchContent_MakeAvailable(fortstd)
+    fortio_language_options(fortstd)
+endif()
+
+# fortzip: Deflate and ZIP checksums. It has no CMake build of its own, so the
+# subdirectory without a CMakeLists.txt only makes its sources available.
+if(NOT TARGET fortzip)
+    FetchContent_Declare(fortzip
+        GIT_REPOSITORY https://github.com/lazy-fortran/fortzip.git
+        GIT_TAG 17fa20a5f757f092c27b98d56ab15cd881552c05
+        GIT_SHALLOW FALSE
+        SOURCE_SUBDIR test
+    )
+    FetchContent_MakeAvailable(fortzip)
+    file(GLOB FORTZIP_SOURCES "${fortzip_SOURCE_DIR}/src/*.f90")
+    add_library(fortzip ${FORTZIP_SOURCES})
+    fortio_language_options(fortzip)
+    set_target_properties(fortzip PROPERTIES
+        Fortran_MODULE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/modules"
+        POSITION_INDEPENDENT_CODE ON
+    )
+    target_include_directories(fortzip PUBLIC
+        "$<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/modules>"
+        "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
+    )
+    set(FORTIO_OWN_FORTZIP fortzip)
+endif()
+
 add_library(fortio
-    src/fortio_posix_io.c
-    src/fortio_posix.f90
+    src/fortio_locks.c
+    src/fortio_locks.f90
     src/fortio_status.f90
     src/fortio_string.f90
     src/fortio_xml.f90
     src/fortio_checksum.f90
-    src/fortio_deflate_encode.c
-    src/fortio_deflate_decode.c
-    src/fortio_deflate_checksums.f90
-    src/fortio_deflate_compress.f90
     src/fortio_compression.f90
     src/fortio_shuffle.f90
     src/fortio_box.f90
@@ -83,7 +133,7 @@ target_include_directories(fortio_netcdf_c PUBLIC
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
     "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
 )
-target_link_libraries(fortio PUBLIC pthread)
+target_link_libraries(fortio PUBLIC fortstd::fortstd fortzip pthread)
 set_target_properties(fortio PROPERTIES
     Fortran_MODULE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/modules"
 )
@@ -91,15 +141,7 @@ target_include_directories(fortio PUBLIC
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/modules>"
     "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
 )
-if(CMAKE_Fortran_COMPILER_ID STREQUAL "GNU")
-    # fortio uses standard allocatable assignment internally. Some consumers,
-    # including libneo, disable that language behavior project-wide.
-    target_compile_options(fortio PRIVATE $<$<COMPILE_LANGUAGE:Fortran>:-frealloc-lhs>)
-    # Concurrent callers need independent automatic locals and recursive entry.
-    target_compile_options(fortio PRIVATE $<$<COMPILE_LANGUAGE:Fortran>:-frecursive>)
-elseif(CMAKE_Fortran_COMPILER_ID MATCHES "NVHPC|PGI")
-    target_compile_options(fortio PRIVATE $<$<COMPILE_LANGUAGE:Fortran>:-Mrecursive>)
-endif()
+fortio_language_options(fortio)
 
 if(FORTIO_BUILD_BENCHMARKS)
     find_package(OpenMP REQUIRED COMPONENTS Fortran)
@@ -210,14 +252,6 @@ if(FORTIO_BUILD_TESTING)
     add_test(NAME bytes COMMAND test_bytes)
 
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-        add_executable(test_posix_transfers test/test_posix_transfers.c)
-        target_compile_definitions(test_posix_transfers PRIVATE
-            FORTIO_POSIX_TRANSFER_WRAP_TEST)
-        target_link_libraries(test_posix_transfers PRIVATE fortio)
-        target_link_options(test_posix_transfers PRIVATE
-            "-Wl,--wrap=pwrite")
-        add_test(NAME posix_transfers COMMAND test_posix_transfers)
-
         add_executable(test_hdf5_close_writes test/test_hdf5_close_writes.f90
             test/pwrite_counter.c)
         target_compile_definitions(test_hdf5_close_writes PRIVATE
@@ -227,11 +261,6 @@ if(FORTIO_BUILD_TESTING)
         add_test(NAME hdf5_close_writes COMMAND test_hdf5_close_writes
             "${CMAKE_CURRENT_BINARY_DIR}/hdf5-close-writes.h5")
     endif()
-
-    add_executable(test_platform_io test/test_platform_io.f90)
-    target_link_libraries(test_platform_io PRIVATE fortio)
-    add_test(NAME platform_io COMMAND test_platform_io
-        "${CMAKE_CURRENT_BINARY_DIR}/platform-io.bin")
 
     add_executable(test_classic_read test/test_classic_read.f90)
     target_link_libraries(test_classic_read PRIVATE fortio)
@@ -464,7 +493,7 @@ endif()
 if(FORTIO_INSTALL)
     install(FILES include/netcdf.h DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
     install(TARGETS fortio_ncgen RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
-    install(TARGETS fortio fortio_netcdf_c EXPORT fortio-targets
+    install(TARGETS fortio fortio_netcdf_c ${FORTIO_OWN_FORTZIP} EXPORT fortio-targets
         ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
         LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
         RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"

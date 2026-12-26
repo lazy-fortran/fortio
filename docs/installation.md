@@ -7,6 +7,11 @@ title: Installation
 Fortio requires Fortran and C compilers and a POSIX threads implementation.
 CMake builds require CMake 3.20 or newer.
 It does not require NetCDF, HDF5, zlib, Zstd, LZO, or LZ4 in production.
+The build fetches [fortstd](https://github.com/lazy-fortran/fortstd) for files
+and threads and [fortzip](https://github.com/lazy-fortran/fortzip) for Deflate.
+An offline build takes their sources from
+`-DFETCHCONTENT_SOURCE_DIR_FORTSTD=...` and
+`-DFETCHCONTENT_SOURCE_DIR_FORTZIP=...`.
 
 ## Build from source
 
@@ -36,7 +41,8 @@ With GNU Fortran, applications that call Fortio concurrently must compile the
 library with `-frecursive`, for example by passing `--flag "-frecursive"` to fpm.
 This gives each call independent automatic local storage and permits concurrent
 entry. Fortio itself needs no OpenMP dependency; applications using OpenMP must
-also enable it for their own parallel code. The CMake target sets `-frecursive`
+also enable it for their own parallel code. Fortio reads chunks on up to
+`OMP_NUM_THREADS` threads, and on one inside an OpenMP parallel region. The CMake target sets `-frecursive`
 for GNU Fortran automatically.
 
 ## Installed CMake package

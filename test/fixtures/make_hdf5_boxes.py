@@ -55,5 +55,8 @@ with open(f"{directory}/list", "w") as listing:
             add("long_filtered", (9000,), "<i4", chunks=(2,), maxshape=(None,),
                 compression="gzip")
             add("deep", (90, 70), "<f8", chunks=(2, 1), maxshape=(None, None))
+            # Enough data for several threads.
+            add("threaded", (700, 450), "<f8", chunks=(64, 64), compression="gzip",
+                shuffle=True)
             # The largest values and a number that is rounded once.
             handle["large"] = np.array([2**64 - 1, 2**63, 2**63 + 1025, 2**53 + 1], "<u8")
