@@ -364,13 +364,13 @@ contains
         logical :: found
 
         call this%close(status)
-        call file_open(file, path, OPEN_READ, outcome)
+        call file_open(file, trim(path), OPEN_READ, outcome)
         if (outcome%ok()) then
             call file_map(file, this%map, outcome)
             call file_close(file, closing)
         end if
         if (.not. outcome%ok()) then
-            call status%set(FORTIO_EIO, "cannot open " // path)
+            call status%set(FORTIO_EIO, "cannot open " // trim(path))
             return
         end if
         allocate (this%recent(REMEMBERED))
