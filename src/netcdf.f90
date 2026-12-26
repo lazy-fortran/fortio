@@ -1,4 +1,5 @@
 module netcdf
+    use, intrinsic :: iso_c_binding, only: c_f_pointer, c_loc
     use, intrinsic :: iso_fortran_env, only: int8, int32, int64, real32, real64
     use fortio_netcdf_classic, only: classic_file_t, classic_dimension_t, &
         classic_attribute_t, classic_variable_t, NC_BYTE, NC_CHAR, NC_SHORT, &
@@ -7,8 +8,8 @@ module netcdf
     use fortio_byte_order, only: exchange
     use fortio_h5read, only: H5_INTEGER, H5_FLOAT, H5_STRING, H5_VLEN
     use fortio_hdf5_reader, only: hdf5_file_t, hdf5_attribute_t
-    use fortio_hdf5_writer, only: hdf5_text_attribute_fits, hdf5_i32_attribute_fits
-    use fortio_netcdf_writer, only: classic_writer_t
+    use fortio_h5write, only: h5_attribute_fits
+    use fortio_netcdf_writer, only: netcdf_writer_t
     use fortio_status, only: fortio_status_t, FORTIO_SUCCESS, FORTIO_ENOTFOUND, &
         FORTIO_ESTATE, FORTIO_ENOTSUP, FORTIO_ESHAPE, FORTIO_EEXIST, &
         FORTIO_EIO, FORTIO_EFORMAT, FORTIO_ERANGE, FORTIO_ETYPE
@@ -66,7 +67,7 @@ module netcdf
     end type netcdf4_file_t
     type(classic_file_t), save, target :: files(MAX_OPEN_FILES)
     type(netcdf4_file_t), save, target :: netcdf4_files(MAX_OPEN_FILES)
-    type(classic_writer_t), save :: writers(MAX_OPEN_FILES)
+    type(netcdf_writer_t), save :: writers(MAX_OPEN_FILES)
     logical, save :: in_use(MAX_OPEN_FILES) = .false.
     logical, save :: writing(MAX_OPEN_FILES) = .false.
     logical, save :: writing_netcdf4(MAX_OPEN_FILES) = .false.
@@ -96,8 +97,9 @@ module netcdf
 
     interface nf90_put_var
         module procedure put_char_scalar, put_char_rank1
-        module procedure put_i8_rank1
-        module procedure put_i32_scalar, put_i32_rank1, put_i32_rank2
+        module procedure put_i8_scalar, put_i8_rank1, put_i8_rank2, put_i8_rank3, put_i8_rank4
+        module procedure put_i32_scalar, put_i32_rank1, put_i32_rank2, put_i32_rank3
+        module procedure put_i32_rank4
         module procedure put_r64_scalar, put_r64_rank1, put_r64_rank2, put_r64_rank3
         module procedure put_r64_rank4
     end interface nf90_put_var
@@ -194,7 +196,7 @@ contains
             code = NF90_EBADID
             return
         end if
-        call writers(slot)%create(path, status)
+        call writers(slot)%create(path, iand(cmode, NF90_NETCDF4) /= 0, status)
         code = status%code
         if (.not. status%ok()) then
             call release_slot(slot)
@@ -216,11 +218,7 @@ contains
             return
         end if
         if (writing(ncid)) then
-            if (writing_netcdf4(ncid)) then
-                call writers(ncid)%close_netcdf4(status)
-            else
-                call writers(ncid)%close(status)
-            end if
+            call writers(ncid)%close(status)
         else if (netcdf4_reading(ncid)) then
             call close_netcdf4_reader(ncid, status)
         else
@@ -317,7 +315,7 @@ contains
             code = NF90_EBADID
             return
         end if
-        if (varid < 1 .or. varid > size(writers(ncid)%variables)) then
+        if (varid < 1 .or. varid > writers(ncid)%nvariables) then
             code = NF90_ENOTVAR
             return
         end if
@@ -338,22 +336,20 @@ contains
         code = finish_status(status)
     end function nf90_def_var_deflate
 
-    !> Storage of a NetCDF-4 variable. The writer stores a variable either
-    !> contiguous or, with deflate, as one chunk covering the whole variable,
-    !> so NF90_CHUNKED accepts only chunk sizes equal to the dimension lengths
-    !> (Fortran order) and NF90_ENOTSUPPORT reports any other chunk grid. A
-    !> variable without deflate is stored contiguous either way.
+    !> Storage of a NetCDF-4 variable, with the chunk lengths in Fortran order.
     integer function nf90_def_var_chunking(ncid, varid, storage, chunksizes) result(code)
         integer, intent(in) :: ncid, varid, storage
         integer, intent(in), optional :: chunksizes(:)
-        integer :: slot, rank, i, length
+        integer(int64), allocatable :: chunk(:)
+        type(fortio_status_t) :: status
+        integer :: slot, i
 
         slot = slot_of(ncid)
         if (.not. valid_writer(slot)) then
             code = NF90_EBADID
             return
         end if
-        if (varid < 1 .or. varid > size(writers(slot)%variables)) then
+        if (varid < 1 .or. varid > writers(slot)%nvariables) then
             code = NF90_ENOTVAR
             return
         end if
@@ -361,22 +357,15 @@ contains
             code = NF90_ENOTSUPPORT
             return
         end if
-        code = NF90_NOERR
-        if (storage == NF90_CONTIGUOUS) return
-        if (storage /= NF90_CHUNKED .or. .not. present(chunksizes)) then
+        if (storage == NF90_CHUNKED .and. present(chunksizes)) then
+            ! nvfortran 26.11 makes the converted reversed section empty.
+            chunk = [(int(chunksizes(i), int64), i=size(chunksizes), 1, -1)]
+        else if (storage /= NF90_CONTIGUOUS) then
             code = NF90_EINVAL
             return
         end if
-        rank = size(writers(slot)%variables(varid)%dimension_ids)
-        if (size(chunksizes) /= rank) then
-            code = NF90_EINVAL
-            return
-        end if
-        do i = 1, rank
-            length = int(writers(slot)%dimensions( &
-                writers(slot)%variables(varid)%dimension_ids(rank - i + 1) + 1)%length)
-            if (chunksizes(i) /= length) code = NF90_ENOTSUPPORT
-        end do
+        call writers(slot)%set_chunks(varid - 1, status, chunk)
+        code = finish_status(status)
     end function nf90_def_var_chunking
 
     integer function nf90_enddef(group_ncid) result(code)
@@ -402,7 +391,7 @@ contains
             code = NF90_EBADID
             return
         end if
-        writers(ncid)%defining = .true.
+        call writers(ncid)%begin_definition()
         code = NF90_NOERR
     end function nf90_redef
 
@@ -456,11 +445,9 @@ contains
         path = group_prefix(ncid)//trim(name)
         found = .false.
         if (writing(slot)) then
-            if (allocated(writers(slot)%groups)) then
-                do i = 1, size(writers(slot)%groups)
-                    if (writers(slot)%groups(i)%path == path) found = .true.
-                end do
-            end if
+            do i = 1, writers(slot)%ngroups
+                if (writers(slot)%groups(i)%path == path) found = .true.
+            end do
         else if (netcdf4_reading(slot)) then
             do i = 1, size(netcdf4_files(slot)%groups)
                 if (netcdf4_files(slot)%groups(i)%path == path) found = .true.
@@ -489,9 +476,8 @@ contains
         if (.not. valid_id(slot)) return
         code = NF90_ENOTVAR
         if (writing(slot)) then
-            if (varid < 1 .or. varid > size(writers(slot)%variables)) return
-            ids = writers(slot)%variables(varid)%dimension_ids
-            lengths = [(writers(slot)%dimensions(ids(i) + 1)%length, i = 1, size(ids))]
+            if (varid < 1 .or. varid > writers(slot)%nvariables) return
+            lengths = writers(slot)%shape(varid - 1)
         else if (netcdf4_reading(slot)) then
             if (varid < 1 .or. varid > size(netcdf4_files(slot)%variables)) return
             ids = netcdf4_files(slot)%variables(varid)%dimension_ids
@@ -555,7 +541,7 @@ contains
         if (valid_id(slot)) then
             if (writing(slot)) then
                 code = NF90_EBADDIM
-                if (dimid < 1 .or. dimid > size(writers(slot)%dimensions)) return
+                if (dimid < 1 .or. dimid > writers(slot)%ndimensions) return
                 length = writers(slot)%dimensions(dimid)%length
                 code = NF90_NOERR
                 return
@@ -779,7 +765,7 @@ contains
         ncid = slot_of(group_ncid)
 
         if (valid_writer(ncid)) then
-            if (varid < 1 .or. varid > size(writers(ncid)%variables)) then
+            if (varid < 1 .or. varid > writers(ncid)%nvariables) then
                 code = NF90_ENOTVAR
                 return
             end if
@@ -956,7 +942,8 @@ contains
             return
         end if
         ! a NetCDF-4 attribute is one HDF5 header message of at most 65535 bytes
-        if (writing_netcdf4(ncid) .and. .not. hdf5_text_attribute_fits(name, trim(value))) then
+        if (writing_netcdf4(ncid) .and. .not. h5_attribute_fits(trim(name), 8, 0, &
+            len_trim(value, kind=int64))) then
             code = NF90_ENOTSUPPORT
             return
         end if
@@ -988,7 +975,8 @@ contains
             code = NF90_EBADID
             return
         end if
-        if (writing_netcdf4(ncid) .and. .not. hdf5_i32_attribute_fits(name, size(values))) then
+        if (writing_netcdf4(ncid) .and. .not. h5_attribute_fits(trim(name), 12, 1, &
+            4 * size(values, kind=int64))) then
             code = NF90_ENOTSUPPORT
             return
         end if
@@ -1265,7 +1253,7 @@ contains
         end if
     end subroutine read_text
 
-    !> Dimension lengths of a variable while reading, in Fortran order.
+    !> Dimension lengths of a variable in Fortran order.
     function lengths_of(slot, varid) result(lengths)
         integer, intent(in) :: slot, varid
         integer(int64), allocatable :: lengths(:)
@@ -1273,7 +1261,10 @@ contains
         logical :: is_group
         integer :: type_class
 
-        if (netcdf4_reading(slot)) then
+        if (writing(slot)) then
+            lengths = writers(slot)%shape(varid - 1)
+            lengths = lengths(size(lengths):1:-1)
+        else if (netcdf4_reading(slot)) then
             call netcdf4_files(slot)%hdf5%describe(netcdf4_files(slot)%variables(varid)%name, &
                 is_group, type_class, lengths, status)
             lengths = lengths(size(lengths):1:-1)
@@ -1295,183 +1286,209 @@ contains
         call file%hdf5%read_text_flat(file%variables(varid)%name, text, status)
     end subroutine read_netcdf4_text
 
-    integer function put_i32_scalar(group_ncid, varid, value) result(code)
-        integer, intent(in) :: group_ncid, varid
-        integer :: ncid
-        integer(int32), intent(in) :: value
+    !> Writes a box of a variable. Without `start` and `count`, as many values as the
+    !> variable has are all of it, whatever their shape. Otherwise the defaults are those
+    !> of netcdf-fortran, see `resolve_box`.
+    integer function put_box(group_ncid, varid, type_code, values, extents, start, count) &
+            result(code)
+        integer, intent(in) :: group_ncid, varid, type_code
+        integer(int8), intent(in), contiguous :: values(:)
+        integer(int64), intent(in) :: extents(:)
+        integer, intent(in), optional :: start(:), count(:)
+        integer(int64), allocatable :: first(:), number(:)
         type(fortio_status_t) :: status
-        ncid = slot_of(group_ncid)
+        integer :: slot
 
-        if (.not. valid_writer(ncid)) then
+        slot = slot_of(group_ncid)
+        if (.not. valid_writer(slot)) then
             code = NF90_EBADID
             return
         end if
-        call writers(ncid)%put_i32_scalar(compatibility_writer_varid(varid), &
-            value, status)
-        code = finish_status(status)
-    end function put_i32_scalar
-
-    integer function put_i8_rank1(group_ncid, varid, value) result(code)
-        integer, intent(in) :: group_ncid, varid
-        integer :: ncid
-        integer(int8), intent(in) :: value(:)
-        type(fortio_status_t) :: status
-        ncid = slot_of(group_ncid)
-
-        if (.not. valid_writer(ncid)) then
-            code = NF90_EBADID
+        if (varid < 1 .or. varid > writers(slot)%nvariables) then
+            code = NF90_ENOTVAR
             return
         end if
-        call writers(ncid)%put_i8_1(compatibility_writer_varid(varid), value, status)
-        code = finish_status(status)
-    end function put_i8_rank1
-
-    integer function put_char_scalar(group_ncid, varid, value) result(code)
-        integer, intent(in) :: group_ncid, varid
-        integer :: ncid
-        character(len=*), intent(in) :: value
-        type(fortio_status_t) :: status
-        ncid = slot_of(group_ncid)
-
-        if (.not. valid_writer(ncid)) then
-            code = NF90_EBADID
-            return
+        call status%clear()
+        number = lengths_of(slot, varid)
+        if (.not. present(start) .and. .not. present(count) .and. &
+            product(number) == product(extents)) then
+            first = 0 * number
+        else
+            call resolve_box(slot, varid, extents, first, number, status, start, count)
         end if
-        call writers(ncid)%put_char_scalar(compatibility_writer_varid(varid), &
-            value, status)
+        if (status%ok()) call writers(slot)%put(varid - 1, type_code, first(size(first):1:-1), &
+            number(size(number):1:-1), values, status)
         code = finish_status(status)
+    end function put_box
+
+    integer function put_char_scalar(group_ncid, varid, value, start, count) result(code)
+        integer, intent(in) :: group_ncid, varid
+        character(len=*), intent(in), target :: value
+        integer, intent(in), optional :: start(:), count(:)
+        integer(int8), pointer, contiguous :: bytes(:)
+
+        call c_f_pointer(c_loc(value), bytes, [len(value, kind=int64)])
+        code = put_box(group_ncid, varid, NF90_CHAR, bytes, [len(value, kind=int64)], start, count)
     end function put_char_scalar
 
-    integer function put_char_rank1(group_ncid, varid, value) result(code)
+    integer function put_char_rank1(group_ncid, varid, value, start, count) result(code)
         integer, intent(in) :: group_ncid, varid
-        integer :: ncid
-        character(len=*), intent(in) :: value(:)
-        type(fortio_status_t) :: status
-        ncid = slot_of(group_ncid)
+        character(len=*), intent(in), target, contiguous :: value(:)
+        integer, intent(in), optional :: start(:), count(:)
+        integer(int8), pointer, contiguous :: bytes(:)
 
-        if (.not. valid_writer(ncid)) then
-            code = NF90_EBADID
-            return
-        end if
-        call writers(ncid)%put_char_1(compatibility_writer_varid(varid), value, status)
-        code = finish_status(status)
+        call c_f_pointer(c_loc(value), bytes, [len(value, kind=int64) * size(value, kind=int64)])
+        code = put_box(group_ncid, varid, NF90_CHAR, bytes, [len(value, kind=int64), size(value, kind=int64)], start, count)
     end function put_char_rank1
 
-    integer function put_i32_rank1(group_ncid, varid, value) result(code)
+    integer function put_i8_scalar(group_ncid, varid, value, start, count) result(code)
         integer, intent(in) :: group_ncid, varid
-        integer :: ncid
-        integer(int32), intent(in) :: value(:)
-        type(fortio_status_t) :: status
-        ncid = slot_of(group_ncid)
+        integer(int8), intent(in), target :: value
+        integer, intent(in), optional :: start(:), count(:)
+        integer(int8), pointer, contiguous :: bytes(:)
 
-        if (.not. valid_writer(ncid)) then
-            code = NF90_EBADID
-            return
-        end if
-        call writers(ncid)%put_i32_1(compatibility_writer_varid(varid), value, status)
-        code = finish_status(status)
+        call c_f_pointer(c_loc(value), bytes, [1])
+        code = put_box(group_ncid, varid, NF90_BYTE, bytes, [integer(int64) ::], start, count)
+    end function put_i8_scalar
+
+    integer function put_i8_rank1(group_ncid, varid, value, start, count) result(code)
+        integer, intent(in) :: group_ncid, varid
+        integer(int8), intent(in), target, contiguous :: value(:)
+        integer, intent(in), optional :: start(:), count(:)
+        integer(int8), pointer, contiguous :: bytes(:)
+
+        call c_f_pointer(c_loc(value), bytes, [size(value, kind=int64)])
+        code = put_box(group_ncid, varid, NF90_BYTE, bytes, shape(value, kind=int64), start, count)
+    end function put_i8_rank1
+
+    integer function put_i8_rank2(group_ncid, varid, value, start, count) result(code)
+        integer, intent(in) :: group_ncid, varid
+        integer(int8), intent(in), target, contiguous :: value(:, :)
+        integer, intent(in), optional :: start(:), count(:)
+        integer(int8), pointer, contiguous :: bytes(:)
+
+        call c_f_pointer(c_loc(value), bytes, [size(value, kind=int64)])
+        code = put_box(group_ncid, varid, NF90_BYTE, bytes, shape(value, kind=int64), start, count)
+    end function put_i8_rank2
+
+    integer function put_i8_rank3(group_ncid, varid, value, start, count) result(code)
+        integer, intent(in) :: group_ncid, varid
+        integer(int8), intent(in), target, contiguous :: value(:, :, :)
+        integer, intent(in), optional :: start(:), count(:)
+        integer(int8), pointer, contiguous :: bytes(:)
+
+        call c_f_pointer(c_loc(value), bytes, [size(value, kind=int64)])
+        code = put_box(group_ncid, varid, NF90_BYTE, bytes, shape(value, kind=int64), start, count)
+    end function put_i8_rank3
+
+    integer function put_i8_rank4(group_ncid, varid, value, start, count) result(code)
+        integer, intent(in) :: group_ncid, varid
+        integer(int8), intent(in), target, contiguous :: value(:, :, :, :)
+        integer, intent(in), optional :: start(:), count(:)
+        integer(int8), pointer, contiguous :: bytes(:)
+
+        call c_f_pointer(c_loc(value), bytes, [size(value, kind=int64)])
+        code = put_box(group_ncid, varid, NF90_BYTE, bytes, shape(value, kind=int64), start, count)
+    end function put_i8_rank4
+
+    integer function put_i32_scalar(group_ncid, varid, value, start, count) result(code)
+        integer, intent(in) :: group_ncid, varid
+        integer(int32), intent(in), target :: value
+        integer, intent(in), optional :: start(:), count(:)
+        integer(int8), pointer, contiguous :: bytes(:)
+
+        call c_f_pointer(c_loc(value), bytes, [4])
+        code = put_box(group_ncid, varid, NF90_INT, bytes, [integer(int64) ::], start, count)
+    end function put_i32_scalar
+
+    integer function put_i32_rank1(group_ncid, varid, value, start, count) result(code)
+        integer, intent(in) :: group_ncid, varid
+        integer(int32), intent(in), target, contiguous :: value(:)
+        integer, intent(in), optional :: start(:), count(:)
+        integer(int8), pointer, contiguous :: bytes(:)
+
+        call c_f_pointer(c_loc(value), bytes, [4 * size(value, kind=int64)])
+        code = put_box(group_ncid, varid, NF90_INT, bytes, shape(value, kind=int64), start, count)
     end function put_i32_rank1
 
-    integer function put_i32_rank2(group_ncid, varid, value) result(code)
+    integer function put_i32_rank2(group_ncid, varid, value, start, count) result(code)
         integer, intent(in) :: group_ncid, varid
-        integer :: ncid
-        integer(int32), intent(in) :: value(:, :)
-        type(fortio_status_t) :: status
-        ncid = slot_of(group_ncid)
+        integer(int32), intent(in), target, contiguous :: value(:, :)
+        integer, intent(in), optional :: start(:), count(:)
+        integer(int8), pointer, contiguous :: bytes(:)
 
-        if (.not. valid_writer(ncid)) then
-            code = NF90_EBADID
-            return
-        end if
-        call writers(ncid)%put_i32_2(compatibility_writer_varid(varid), value, status)
-        code = finish_status(status)
+        call c_f_pointer(c_loc(value), bytes, [4 * size(value, kind=int64)])
+        code = put_box(group_ncid, varid, NF90_INT, bytes, shape(value, kind=int64), start, count)
     end function put_i32_rank2
 
-    integer function put_r64_scalar(group_ncid, varid, value) result(code)
+    integer function put_i32_rank3(group_ncid, varid, value, start, count) result(code)
         integer, intent(in) :: group_ncid, varid
-        integer :: ncid
-        real(real64), intent(in) :: value
-        type(fortio_status_t) :: status
-        ncid = slot_of(group_ncid)
+        integer(int32), intent(in), target, contiguous :: value(:, :, :)
+        integer, intent(in), optional :: start(:), count(:)
+        integer(int8), pointer, contiguous :: bytes(:)
 
-        if (.not. valid_writer(ncid)) then
-            code = NF90_EBADID
-            return
-        end if
-        call writers(ncid)%put_r64_scalar(compatibility_writer_varid(varid), &
-            value, status)
-        code = finish_status(status)
+        call c_f_pointer(c_loc(value), bytes, [4 * size(value, kind=int64)])
+        code = put_box(group_ncid, varid, NF90_INT, bytes, shape(value, kind=int64), start, count)
+    end function put_i32_rank3
+
+    integer function put_i32_rank4(group_ncid, varid, value, start, count) result(code)
+        integer, intent(in) :: group_ncid, varid
+        integer(int32), intent(in), target, contiguous :: value(:, :, :, :)
+        integer, intent(in), optional :: start(:), count(:)
+        integer(int8), pointer, contiguous :: bytes(:)
+
+        call c_f_pointer(c_loc(value), bytes, [4 * size(value, kind=int64)])
+        code = put_box(group_ncid, varid, NF90_INT, bytes, shape(value, kind=int64), start, count)
+    end function put_i32_rank4
+
+    integer function put_r64_scalar(group_ncid, varid, value, start, count) result(code)
+        integer, intent(in) :: group_ncid, varid
+        real(real64), intent(in), target :: value
+        integer, intent(in), optional :: start(:), count(:)
+        integer(int8), pointer, contiguous :: bytes(:)
+
+        call c_f_pointer(c_loc(value), bytes, [8])
+        code = put_box(group_ncid, varid, NF90_DOUBLE, bytes, [integer(int64) ::], start, count)
     end function put_r64_scalar
 
     integer function put_r64_rank1(group_ncid, varid, value, start, count) result(code)
         integer, intent(in) :: group_ncid, varid
-        integer :: ncid
-        real(real64), intent(in) :: value(:)
+        real(real64), intent(in), target, contiguous :: value(:)
         integer, intent(in), optional :: start(:), count(:)
-        type(fortio_status_t) :: status
-        ncid = slot_of(group_ncid)
+        integer(int8), pointer, contiguous :: bytes(:)
 
-        if (.not. valid_writer(ncid)) then
-            code = NF90_EBADID
-            return
-        end if
-        if (present(start) .neqv. present(count)) then
-            code = NF90_EINVAL
-            return
-        end if
-        if (present(start)) then
-            call writers(ncid)%put_r64_slice(compatibility_writer_varid(varid), &
-                value, start, count, status)
-        else
-            call writers(ncid)%put_r64_1(compatibility_writer_varid(varid), &
-                value, status)
-        end if
-        code = finish_status(status)
+        call c_f_pointer(c_loc(value), bytes, [8 * size(value, kind=int64)])
+        code = put_box(group_ncid, varid, NF90_DOUBLE, bytes, shape(value, kind=int64), start, count)
     end function put_r64_rank1
 
-    integer function put_r64_rank2(group_ncid, varid, value) result(code)
+    integer function put_r64_rank2(group_ncid, varid, value, start, count) result(code)
         integer, intent(in) :: group_ncid, varid
-        integer :: ncid
-        real(real64), intent(in) :: value(:, :)
-        type(fortio_status_t) :: status
-        ncid = slot_of(group_ncid)
+        real(real64), intent(in), target, contiguous :: value(:, :)
+        integer, intent(in), optional :: start(:), count(:)
+        integer(int8), pointer, contiguous :: bytes(:)
 
-        if (.not. valid_writer(ncid)) then
-            code = NF90_EBADID
-            return
-        end if
-        call writers(ncid)%put_r64_2(compatibility_writer_varid(varid), value, status)
-        code = finish_status(status)
+        call c_f_pointer(c_loc(value), bytes, [8 * size(value, kind=int64)])
+        code = put_box(group_ncid, varid, NF90_DOUBLE, bytes, shape(value, kind=int64), start, count)
     end function put_r64_rank2
 
-    integer function put_r64_rank3(group_ncid, varid, value) result(code)
+    integer function put_r64_rank3(group_ncid, varid, value, start, count) result(code)
         integer, intent(in) :: group_ncid, varid
-        integer :: ncid
-        real(real64), intent(in) :: value(:, :, :)
-        type(fortio_status_t) :: status
-        ncid = slot_of(group_ncid)
+        real(real64), intent(in), target, contiguous :: value(:, :, :)
+        integer, intent(in), optional :: start(:), count(:)
+        integer(int8), pointer, contiguous :: bytes(:)
 
-        if (.not. valid_writer(ncid)) then
-            code = NF90_EBADID
-            return
-        end if
-        call writers(ncid)%put_r64_3(compatibility_writer_varid(varid), value, status)
-        code = finish_status(status)
+        call c_f_pointer(c_loc(value), bytes, [8 * size(value, kind=int64)])
+        code = put_box(group_ncid, varid, NF90_DOUBLE, bytes, shape(value, kind=int64), start, count)
     end function put_r64_rank3
 
-    integer function put_r64_rank4(group_ncid, varid, value) result(code)
+    integer function put_r64_rank4(group_ncid, varid, value, start, count) result(code)
         integer, intent(in) :: group_ncid, varid
-        integer :: ncid
-        real(real64), intent(in) :: value(:, :, :, :)
-        type(fortio_status_t) :: status
-        ncid = slot_of(group_ncid)
+        real(real64), intent(in), target, contiguous :: value(:, :, :, :)
+        integer, intent(in), optional :: start(:), count(:)
+        integer(int8), pointer, contiguous :: bytes(:)
 
-        if (.not. valid_writer(ncid)) then
-            code = NF90_EBADID
-            return
-        end if
-        call writers(ncid)%put_r64_4(compatibility_writer_varid(varid), value, status)
-        code = finish_status(status)
+        call c_f_pointer(c_loc(value), bytes, [8 * size(value, kind=int64)])
+        code = put_box(group_ncid, varid, NF90_DOUBLE, bytes, shape(value, kind=int64), start, count)
     end function put_r64_rank4
 
     function nf90_strerror(code) result(message)
@@ -1554,7 +1571,7 @@ contains
         integer :: i
 
         dimid = 0
-        do i = 1, size(writers(ncid)%dimensions)
+        do i = 1, writers(ncid)%ndimensions
             if (writers(ncid)%dimensions(i)%name == trim(name)) then
                 dimid = i
                 return
@@ -1568,7 +1585,7 @@ contains
         integer :: i
 
         varid = -1
-        do i = 1, size(writers(ncid)%variables)
+        do i = 1, writers(ncid)%nvariables
             if (writers(ncid)%variables(i)%name == trim(name)) then
                 varid = i
                 return
@@ -1966,8 +1983,8 @@ contains
         code = NF90_NOERR
     end function inquire_netcdf4_variable
 
-    !> The box that nf90_get_var reads, with netcdf-fortran's defaults: start is one, count
-    !> is the shape of the destination and one in the dimensions after it.
+    !> The box that is read or written, with netcdf-fortran's defaults: start is one, count
+    !> is the shape of the array and one in the dimensions after it.
     subroutine resolve_box(slot, varid, extents, first, number, status, start, count, map)
         integer, intent(in) :: slot, varid
         integer(int64), intent(in) :: extents(:)
@@ -2012,7 +2029,7 @@ contains
         if (any(first < 0 .or. number < 0 .or. first > lengths - number)) then
             call status%set(NF90_EINVAL, "requested hyperslab is outside the variable")
         else if (product(number) /= product(extents)) then
-            call status%set(NF90_EINVAL, "destination size does not match the hyperslab")
+            call status%set(NF90_EINVAL, "the array does not match the size of the hyperslab")
         end if
     end subroutine resolve_box
 

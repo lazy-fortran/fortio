@@ -99,13 +99,13 @@ add_library(fortio
     src/fortio_box.f90
     src/fortio_byte_order.f90
     src/fortio_chunks.f90
+    src/fortio_storage.f90
     src/fortio_bytes.f90
     src/fortio_netcdf_classic.f90
     src/fortio_netcdf_writer.f90
     src/fortio_h5read.f90
     src/fortio_h5write.f90
     src/fortio_hdf5_reader.f90
-    src/fortio_hdf5_writer.f90
     src/fortio_zip.f90
     src/fortio.f90
     src/hdf5_tools.f90
@@ -303,6 +303,19 @@ if(FORTIO_BUILD_TESTING)
     add_test(NAME netcdf_hyperslab COMMAND test_netcdf_hyperslab
         "${CMAKE_CURRENT_BINARY_DIR}/hyperslab-oracle.nc"
         "${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/oracle.cdl")
+
+    add_executable(test_netcdf_write test/test_netcdf_write.f90)
+    target_link_libraries(test_netcdf_write PRIVATE fortio)
+    add_test(NAME netcdf_write COMMAND test_netcdf_write
+        "${CMAKE_CURRENT_BINARY_DIR}/write.nc"
+        "${CMAKE_CURRENT_BINARY_DIR}/write-classic.nc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/verify_netcdf_write.py")
+
+    add_executable(test_hdf5_change test/test_hdf5_change.f90)
+    target_link_libraries(test_hdf5_change PRIVATE fortio)
+    add_test(NAME hdf5_change COMMAND test_hdf5_change
+        "${CMAKE_CURRENT_BINARY_DIR}/change"
+        "${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/hdf5_change.py")
 
     add_executable(test_netcdf4_large_header test/test_netcdf4_large_header.f90)
     target_link_libraries(test_netcdf4_large_header PRIVATE fortio)

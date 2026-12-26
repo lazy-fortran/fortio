@@ -1,10 +1,10 @@
 program test_hdf5_write_oracle
-    use, intrinsic :: iso_fortran_env, only: int32, real64
+    use, intrinsic :: iso_fortran_env, only: int32, int64, real64
     use fortio, only: fortio_file_t, fortio_status_t
-    use fortio_hdf5_writer, only: hdf5_writer_t
+    use fortio_h5write, only: h5_writer_t
     implicit none
 
-    type(hdf5_writer_t) :: writer
+    type(h5_writer_t) :: writer
     type(fortio_file_t) :: reader
     type(fortio_status_t) :: status
     character(len=1024) :: path, dump_path, command, line
@@ -26,21 +26,22 @@ program test_hdf5_write_oracle
 
     call writer%create(trim(path), status)
     if (.not. status%ok()) error stop status%message
-    call writer%add_i32_scalar("scalar", 42_int32, status)
+    call writer%write("scalar", [42_int32], status, dims=[integer(int64) ::])
     if (.not. status%ok()) error stop status%message
-    call writer%add_r64_1("vector", [1.25_real64, -2.5_real64, 4.75_real64], status)
+    call writer%write("vector", [1.25_real64, -2.5_real64, 4.75_real64], status)
     if (.not. status%ok()) error stop status%message
-    call writer%add_r64_2("matrix", matrix_input, status)
+    call writer%write("matrix", [matrix_input], status, dims=[2_int64, 3_int64])
     if (.not. status%ok()) error stop status%message
-    call writer%define_group("/metadata", status)
+    call writer%create_group("/metadata", status)
     if (.not. status%ok()) error stop status%message
-    call writer%add_i32_scalar("/grid/Nt", 32_int32, status)
+    call writer%write("/grid/Nt", [32_int32], status, dims=[integer(int64) ::])
     if (.not. status%ok()) error stop status%message
-    call writer%add_r64_scalar("/grid/deep/value", 9.5_real64, status)
+    call writer%write("/grid/deep/value", [9.5_real64], status, dims=[integer(int64) ::])
     if (.not. status%ok()) error stop status%message
-    call writer%add_i32_3("/grid/int_cube", int_cube, status)
+    call writer%write("/grid/int_cube", [int_cube], status, dims=[2_int64, 2_int64, 2_int64])
     if (.not. status%ok()) error stop status%message
-    call writer%add_r64_5("/grid/rank5", rank5, status)
+    call writer%write("/grid/rank5", [rank5], status, &
+        dims=[3_int64, 1_int64, 2_int64, 1_int64, 2_int64])
     if (.not. status%ok()) error stop status%message
     call writer%close(status)
     if (.not. status%ok()) error stop status%message

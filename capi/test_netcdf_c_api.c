@@ -29,7 +29,7 @@ static void write_file(const char *path)
 {
     int root, channel, nested, dim, samples, matrix, label_dim, label_var, found, ids[2];
     size_t chunks[2] = {4, 4};
-    size_t small[1] = {2};
+    size_t large[1] = {5};
     double values[4] = {1.0, 2.0, 3.0, 4.0};
     double cov[4][4];
     double first = -1.5, window[2] = {0.25, 0.5};
@@ -44,7 +44,7 @@ static void write_file(const char *path)
     CHECK(nc_def_dim(channel, "sample", 4, &dim));
     CHECK(nc_def_var(channel, "samples", NC_DOUBLE, 1, &dim, &samples));
     CHECK(nc_def_var_chunking(channel, samples, NC_CHUNKED, chunks));
-    EXPECT(nc_def_var_chunking(channel, samples, NC_CHUNKED, small) == NC_ENOTBUILT);
+    EXPECT(nc_def_var_chunking(channel, samples, NC_CHUNKED, large) == NC_EINVAL);
     CHECK(nc_def_var_deflate(channel, samples, 1, 1, 1));
     CHECK(nc_put_att_double(channel, NC_GLOBAL, "valid_from", NC_DOUBLE, 1, &first));
     CHECK(nc_put_att_double(channel, NC_GLOBAL, "window", NC_DOUBLE, 2, window));

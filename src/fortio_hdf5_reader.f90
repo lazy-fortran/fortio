@@ -1,8 +1,9 @@
 !> HDF5 files read by path into Fortran arrays, dimensions in Fortran order.
 module fortio_hdf5_reader
     use, intrinsic :: iso_fortran_env, only: int8, int32, int64, real64
-    use fortio_h5read, only: h5_reader_t, h5_type_t, h5_element_type_t, decode_int64, decode_real64, &
-        H5_INTEGER, H5_FLOAT, H5_STRING
+    use fortio_h5read, only: h5_reader_t, h5_type_t, h5_element_type_t, decode_int64, &
+        decode_real64, H5_INTEGER, H5_FLOAT, H5_STRING
+    use fortio_h5write, only: h5_writer_t
     use fortio_status, only: fortio_status_t, FORTIO_ENOTFOUND, FORTIO_ENOTSUP, &
         FORTIO_ESHAPE, FORTIO_ETYPE
     use fortio_string, only: string_t, assignment(=), len
@@ -51,6 +52,7 @@ module fortio_hdf5_reader
         procedure :: describe => hdf5_describe
         procedure :: list_children => hdf5_list_children
         procedure :: get_attributes => hdf5_get_attributes
+        procedure :: copy_object => hdf5_copy_object
     end type hdf5_file_t
 
 contains
@@ -119,6 +121,16 @@ contains
     end subroutine hdf5_list_children
 
     !> Integer, floating-point and fixed-width text attributes, the others left out.
+    !> Adds a copy of the object `path` as `copy` to the file of `writer`.
+    subroutine hdf5_copy_object(this, path, writer, copy, status)
+        class(hdf5_file_t), intent(inout) :: this
+        character(len=*), intent(in) :: path, copy
+        type(h5_writer_t), intent(inout) :: writer
+        type(fortio_status_t), intent(inout) :: status
+
+        call writer%copy(this%file, clean(path), copy, status)
+    end subroutine hdf5_copy_object
+
     subroutine hdf5_get_attributes(this, path, attributes, status)
         class(hdf5_file_t), intent(inout) :: this
         character(len=*), intent(in) :: path

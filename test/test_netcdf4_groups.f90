@@ -60,8 +60,8 @@ contains
         call check(nf90_def_var(nested, "covariance", NF90_DOUBLE, [dim, dim], covariance), &
             "covariance")
         call check(nf90_put_att(nested, NF90_GLOBAL, "units", "V"), "units")
-        if (nf90_def_var_chunking(channel, samples, NF90_CHUNKED, [2]) /= NF90_ENOTSUPPORT) &
-            error stop "a chunk grid smaller than the variable must be refused"
+        if (nf90_def_var_chunking(channel, samples, NF90_CHUNKED, [5]) /= NF90_EINVAL) &
+            error stop "a chunk longer than its dimension must be refused"
         if (nf90_def_grp(ncid, "a/b", refused) /= NF90_EINVAL) &
             error stop "a group name with / must be refused"
         call check(nf90_enddef(ncid), "enddef")

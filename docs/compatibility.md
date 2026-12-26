@@ -16,10 +16,10 @@ an error; they must not silently degrade the file.
 | NetCDF CDF-2 | yes | yes | 64-bit offsets |
 | NetCDF-4/HDF5 | yes | yes | Required HDF5 subset |
 | HDF5 contiguous datasets | yes | yes | Required numeric and text types |
-| HDF5 superblock 0 input | yes | no | Legacy object headers and symbol-table groups |
+| HDF5 superblock 0 to 3 of existing files | yes | yes | Changed in place, new files have superblock 2 |
 | Legacy one-element integer scalars | yes | no | Rank-1 length-one datasets read as scalars |
 | HDF5 single-chunk datasets | yes | yes | Shuffle and Deflate supported |
-| HDF5 multi-chunk datasets | yes | no | Every chunk index of the HDF5 library, chunks not written read as the fill value |
+| HDF5 multi-chunk datasets | yes | yes | Reads every chunk index of the HDF5 library, chunks not written read as the fill value |
 | CDF-5 | no | no | No downstream requirement |
 
 ## General HDF5 reader
@@ -51,9 +51,11 @@ The `netcdf` module provides the required overloads of:
   destination return `NF90_ERANGE` if a value does not fit;
 - every numeric type of both formats on input, including unsigned and 64-bit
   integers, converted to `integer(int32)` or `real(real64)`;
-- `nf90_def_var_deflate` and `nf90_def_var_chunking` for the whole-variable
-  chunk layout; a chunk grid smaller than the variable returns
-  `NF90_ENOTSUPPORT`;
+- blocks of any shape in `nf90_put_var`, for both formats and any chunks, with
+  the same defaults. Elements never written hold `_FillValue` or the default
+  fill value of netCDF. Definitions after `nf90_redef` may follow data;
+- `nf90_def_var_deflate` and `nf90_def_var_chunking` with any chunk lengths up
+  to those of the dimensions. Both must come before the first values;
 - error codes and `nf90_strerror`.
 
 The adapter is source-compatible only for those overloads. It is not a
@@ -95,6 +97,11 @@ datasets, append, copy, replacement, and deletion. MEPHIT's required
 Legacy superblock-0 files use version-1 object headers and symbol-table
 groups, which the same reader handles.
 
+`h5_open_rw` changes a file in place. Objects that are not touched keep their
+bytes, including datatypes, links and attributes that fortio does not write
+itself. An object with several hard links can change only if its header has
+room for the change. `h5_delete` and overwriting free the space for later data.
+
 The underlying HDF5 engine additionally exposes object description, child
 listing, existence checks, 64-bit integer arrays, and the complex array ranks
 used downstream. Complex values use the compound representation expected by
@@ -104,7 +111,8 @@ the ITP files.
 
 - full HDF5 or netcdf-fortran API compatibility;
 - arbitrary HDF5 compound types and variable-length types other than scalar strings;
-- external, soft, and virtual links;
+- copying soft and external links, virtual datasets;
+- record dimensions (`NF90_UNLIMITED`) when writing;
 - filters other than Deflate, shuffle and Fletcher-32;
 - HDF5 dense attribute storage when writing: a NetCDF-4 attribute above the
   65535 bytes of one object header message is rejected by `nf90_put_att`
