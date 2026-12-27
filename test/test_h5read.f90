@@ -1,9 +1,9 @@
 program test_h5read
-    use, intrinsic :: iso_fortran_env, only: int8, int64, real64
+    use, intrinsic :: iso_fortran_env, only: int64, real64
     use fortio_status, only: fortio_status_t
     use fortio_string, only: string_t, string, join, len, assignment(=), operator(//), &
         operator(==)
-    use fortio_h5read, only: h5_reader_t, h5_type_t, H5_STRING, H5_VLEN, H5_COMPOUND
+    use fortio_h5read, only: h5_reader_t, h5_type_t, H5_STRING, H5_VLEN
     implicit none
 
     type(string_t) :: dir, script

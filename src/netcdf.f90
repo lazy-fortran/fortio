@@ -1,6 +1,6 @@
 module netcdf
     use, intrinsic :: iso_c_binding, only: c_f_pointer, c_loc
-    use, intrinsic :: iso_fortran_env, only: int8, int32, int64, real32, real64
+    use, intrinsic :: iso_fortran_env, only: int8, int32, int64, real64
     use fortio_netcdf_classic, only: classic_file_t, classic_dimension_t, &
         classic_attribute_t, classic_variable_t, NC_BYTE, NC_CHAR, NC_SHORT, &
         NC_INT, NC_FLOAT, NC_DOUBLE, NC_UBYTE, NC_USHORT, NC_UINT, NC_INT64, NC_UINT64, &
