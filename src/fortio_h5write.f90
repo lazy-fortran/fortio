@@ -1633,7 +1633,7 @@ contains
         if (n == 1 .and. .not. o%extendible) return
         filtered = is_filtered(o%store)
         ! bytes that hold the size of a chunk, one more than libhdf5 needs for the raw size
-        width = min(8_int64, 1 + (bit_length(product(o%store%chunk) * o%store%width) + 7) / 8)
+        width = min(8, 1 + (bit_length(product(o%store%chunk) * o%store%width) + 7) / 8)
         record = 8
         if (filtered) record = 8 + width + 4
         header = this%file%end
