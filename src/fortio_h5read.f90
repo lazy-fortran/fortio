@@ -17,7 +17,7 @@ module fortio_h5read
         CHUNK_DAMAGED, CHUNK_CHECKSUM
     use fortio_status, only: fortio_status_t, FORTIO_EFORMAT, FORTIO_EIO, FORTIO_ENOTFOUND, &
         FORTIO_ENOTSUP, FORTIO_ERANGE, FORTIO_ETYPE
-    use fortio_string, only: string_t, string, append, assignment(=), operator(//), &
+    use fortio_string, only: string_t, assignment(=), operator(//), &
         operator(==), len
     use fortstd_status, only: status_t
     use fortstd_system, only: file_t, file_map_t, file_open, file_close, file_map, file_unmap, &

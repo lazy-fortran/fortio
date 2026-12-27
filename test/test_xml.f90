@@ -1,6 +1,6 @@
 program test_xml
     use fortio_status, only: fortio_status_t
-    use fortio_string, only: string_t, string, len, assignment(=), operator(//), operator(==)
+    use fortio_string, only: string_t, len, assignment(=), operator(//), operator(==)
     use fortio_xml, only: xml_reader_t, XML_EOF, XML_START, XML_END, XML_TEXT, XML_ERROR
     implicit none
 

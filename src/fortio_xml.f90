@@ -7,7 +7,7 @@
 !> unknown entity reference is kept literally.
 module fortio_xml
     use fortio_status, only: fortio_status_t, FORTIO_EFORMAT, FORTIO_EIO, FORTIO_ESTATE
-    use fortio_string, only: string_t, string, assignment(=)
+    use fortio_string, only: string_t, assignment(=)
     implicit none
     private
 
