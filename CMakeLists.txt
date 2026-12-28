@@ -228,6 +228,13 @@ if(FORTIO_BUILD_TESTING)
     target_link_libraries(test_string PRIVATE fortio)
     add_test(NAME string COMMAND test_string)
 
+    if(CMAKE_Fortran_COMPILER_ID STREQUAL "GNU")
+        add_test(NAME ieee_scope COMMAND
+            "${CMAKE_CURRENT_SOURCE_DIR}/test/test_ieee_scope.sh"
+            "${CMAKE_Fortran_COMPILER}" "${CMAKE_CURRENT_BINARY_DIR}/modules"
+            "${CMAKE_CURRENT_BINARY_DIR}/ieee_scope")
+    endif()
+
     add_executable(test_h5read test/test_h5read.f90)
     target_link_libraries(test_h5read PRIVATE fortio)
     add_test(NAME h5read COMMAND test_h5read

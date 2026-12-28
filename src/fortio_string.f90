@@ -4,7 +4,6 @@
 !> comparisons are exact, unlike blank-padded intrinsic character comparison.
 module fortio_string
     use, intrinsic :: iso_fortran_env, only: int32, int64, real32, real64
-    use, intrinsic :: ieee_arithmetic, only: ieee_is_nan, ieee_is_finite
     implicit none
     private
 
@@ -165,6 +164,9 @@ contains
     end function string_from_real64
 
     impure function shortest_real(value, max_digits, single) result(s)
+        ! In module scope gfortran would save and restore the floating-point state
+        ! in every procedure of all modules that use this one.
+        use, intrinsic :: ieee_arithmetic, only: ieee_is_nan, ieee_is_finite
         real(real64), intent(in) :: value
         integer, intent(in) :: max_digits
         logical, intent(in) :: single
