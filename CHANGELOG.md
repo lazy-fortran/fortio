@@ -1,6 +1,9 @@
 # Changelog
 
 ## Unreleased
+- Import `ieee_arithmetic` only where it is used. With gfortran, every procedure
+  of a program that uses `netcdf` in its modules saved and restored the
+  floating-point state in each call.
 - Keep decompressed chunks that a read used only in part, up to 64 MiB for each
   of the last eight datasets, and read further chunks ahead on idle threads.
 - Keep names intact when several threads use files at once. With gfortran, the
