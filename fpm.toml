@@ -25,7 +25,7 @@ source-form = "free"
 
 [dependencies]
 fortzip = { git = "https://github.com/lazy-fortran/fortzip.git", rev = "9a034dcb63d7cfc92f742e1e13594738fb6039b0" }
-fortstd = { git = "https://github.com/lazy-fortran/fortstd.git", rev = "6c433d9685202db19f4b3ed5929fa8a38aa0181d" }
+fortstd = { git = "https://github.com/lazy-fortran/fortstd.git", rev = "60fbcff9dd58d473d17b5422cb450d5fae2f8922" }
 
 [[executable]]
 name = "fortio_ncgen"
