@@ -68,7 +68,7 @@ endif()
 if(NOT TARGET fortzip)
     FetchContent_Declare(fortzip
         GIT_REPOSITORY https://github.com/lazy-fortran/fortzip.git
-        GIT_TAG afb5e2454cfc8810fcd5f9437928fb54b84c4e69
+        GIT_TAG 9a034dcb63d7cfc92f742e1e13594738fb6039b0
         GIT_SHALLOW FALSE
         SOURCE_SUBDIR test
     )
